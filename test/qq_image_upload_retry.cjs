@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const vm = require('node:vm');
+const {imagePreflightError} = require('../scripts/qq/core/image_upload.cjs');
 
 const source = fs.readFileSync(require.resolve('../scripts/qq/core/forwarder.cjs'), 'utf8');
 const start = source.indexOf('async function processMessage(');
@@ -16,6 +17,8 @@ const warnings = [];
 let uploadCount = 0;
 let failImageMessage = false;
 let unknownAlerts = 0;
+let convertedImages = 0;
+let converterUnavailable = false;
 const localPath = path.join('test', 'chart.png');
 const message = {
   channel_id:'exchange',source_message_id:'1234567890123456789',content_sha256:'digest',
@@ -29,9 +32,16 @@ const processMessage = vm.runInNewContext(`${source.slice(start,end)}\nprocessMe
   target:{group_openid:'primary'},liuyudong:{channelId:'liu'},
   fengxun:{channelId:'feng',afterSend:()=>{}},
   yanchi:{channelIds:[],fanwanChannelId:'fan',afterSend:()=>{}},
-  crypto,path,Date,Buffer,groupCooldownUntil:new Map(),rateLimitCooldownMs:120000,
+  crypto,path,Date,Buffer,root:'test',groupCooldownUntil:new Map(),rateLimitCooldownMs:120000,
+  imagePreflightError,convertWebp:async()=>{
+    if (converterUnavailable) throw Error('WebP converter unavailable');
+    convertedImages++;
+    return {bytes:Buffer.from('converted PNG'),fileName:'chart.png'};
+  },
   fs:{existsSync:()=>true,readFileSync:()=>Buffer.from('png bytes')},
-  state:{prepare:()=>({get:(key,index)=>attempts.get(`${key}:${index}`)})},
+  state:{prepare:sql=>({get:(key,index)=>sql.includes("status='skipped_attachment'")
+    ? [...attempts.entries()].find(([part,value])=>part.startsWith(`${key}:`) && value.status==='skipped_attachment')?.[1]
+    : attempts.get(`${key}:${index}`)})},
   record:(key,index,type,_message,status)=>{
     if (type === 'image') imageStates.push(status);
     attempts.set(`${key}:${index}`,
@@ -42,6 +52,11 @@ const processMessage = vm.runInNewContext(`${source.slice(start,end)}\nprocessMe
     {type:'image',sourceUrl:message.attachments[0].source_url,content:' '}],
   post:async (endpoint,payload)=>{
     requests.push(endpoint);
+    if (endpoint === 'files' && convertedImages) {
+      assert.equal(payload.file_name,'chart.png');
+      assert.equal(Buffer.from(payload.file_data,'base64').toString(),'converted PNG');
+      assert.equal(payload.srv_send_msg,false);
+    }
     if (endpoint === 'files' && ++uploadCount === 1) {
       const error = Error('fetch failed');
       error.cause = {code:'ECONNRESET'};
@@ -87,5 +102,27 @@ const processMessage = vm.runInNewContext(`${source.slice(start,end)}\nprocessMe
   assert.equal(await processMessage(pending,{group_openid:'group3'}),'accepted');
   assert.deepEqual(requests.slice(beforePending),['messages','files','messages'],
     'a newly downloaded image retries immediately without resending accepted text');
+  const webp = {...message,source_message_id:'1234567890123456792',content_sha256:'webp',
+    attachments:[{...message.attachments[0],local_path:'chart.webp'}]};
+  const webpKey = crypto.createHash('sha256').update(JSON.stringify(['group3',webp.channel_id,
+    webp.source_message_id,webp.content_sha256])).digest('hex');
+  attempts.set(`${webpKey}:0`,{status:'accepted',type:'text'});
+  converterUnavailable = true;
+  const beforeWebp = requests.length;
+  assert.equal(await processMessage(webp,{group_openid:'group3'}),'deferred');
+  assert.equal(requests.length,beforeWebp,'conversion failure must not upload or resend text');
+  converterUnavailable = false;
+  assert.equal(await processMessage(webp,{group_openid:'group3'}),'accepted');
+  assert.equal(convertedImages,1);
+  assert.deepEqual(requests.slice(beforeWebp),['files','messages']);
+  assert.equal(await processMessage(webp,{group_openid:'group3'}),'accepted');
+  assert.equal(requests.length,beforeWebp+2,'restart/retry must not resend accepted image');
+  const unsupported = {...message,source_message_id:'1234567890123456793',content_sha256:'gif',
+    attachments:[{...message.attachments[0],local_path:'chart.gif'}]};
+  const beforeUnsupported = requests.length;
+  assert.equal(await processMessage(unsupported,{group_openid:'group3'}),'skipped_attachment');
+  assert.equal(await processMessage(unsupported,{group_openid:'group3'}),'skipped_attachment');
+  assert.deepEqual(requests.slice(beforeUnsupported),['messages']);
+  assert.equal(unknownAlerts,1,'format/conversion errors cannot become unknown send alerts');
   console.log('An image upload failure retries safely without resending accepted text.');
 })().catch(error=>{console.error(error);process.exitCode=1;});

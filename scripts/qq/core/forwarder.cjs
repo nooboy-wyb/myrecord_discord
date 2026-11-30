@@ -13,6 +13,7 @@ const {createOutbox} = require('./outbox.cjs');
 const {resolveSourceTimestamp} = require('./source_timestamp.cjs');
 const {createTimestampDiagnostics} = require('./timestamp_diagnostics.cjs');
 const {createSourceIdentityGuard} = require('./source_identity.cjs');
+const {convertWebp,imagePreflightError} = require('./image_upload.cjs');
 const {planTelegram,telegramAllowed} = require('./telegram_source.cjs');
 const alerts = require('./alerts.cjs');
 const exchangeChannelId = '1265882617530814535';
@@ -488,11 +489,18 @@ async function processMessage(message, context = {}) {
         if (!attachment || attachment.status !== 'saved' || !attachment.local_path || !fs.existsSync(attachment.local_path)) {
           throw Error(`Original image unavailable: ${attachment?.error || 'not downloaded'}`);
         }
-        const bytes = fs.readFileSync(attachment.local_path);
-        if (!/\.(png|jpe?g)$/i.test(attachment.local_path)) throw Error('Original image format requires separate validation');
-        if (bytes.length > 5_000_000) throw Error('Original image exceeds 5 MB direct upload limit; chunk upload is required');
+        let bytes = fs.readFileSync(attachment.local_path);
+        let fileName = path.basename(attachment.local_path);
+        if (/\.webp$/i.test(attachment.local_path)) {
+          const converted = await convertWebp(attachment.local_path,{root});
+          bytes = converted.bytes;
+          fileName = converted.fileName;
+        } else if (!/\.(png|jpe?g)$/i.test(attachment.local_path)) {
+          throw imagePreflightError('Original image format requires separate validation');
+        }
+        if (bytes.length > 5_000_000) throw imagePreflightError('Original image exceeds 5 MB direct upload limit; chunk upload is required');
         imageUploadStarted = true;
-        const uploaded = await post('files', {file_type: 1,file_name: path.basename(attachment.local_path),
+        const uploaded = await post('files', {file_type: 1,file_name: fileName,
           file_data: bytes.toString('base64'),srv_send_msg: false},groupOpenid);
         if (!uploaded.file_info) throw Error('QQ image upload returned no file_info');
         payload = {msg_type: 7,content:part.content || ' ',media: {file_info: uploaded.file_info}};
@@ -523,6 +531,16 @@ async function processMessage(message, context = {}) {
       const preflight = !qqMessageStarted;
       const rateLimited = error.platformCode === '40034100' && error.httpStatus === 400;
       const errorDetail = [error.message,error.cause?.code,error.cause?.message].filter(Boolean).join(' | ');
+      if (preflight && error.permanentPreflight) {
+        record(key,index,part.type,message,'skipped_attachment',{error:errorDetail},context);
+        try {
+          saveDiagnostic({event_id:crypto.randomUUID(),at:Date.now(),code:'QQ_ATTACHMENT_SKIPPED',
+            channel_id:message.channel_id,source_message_id:message.source_message_id,
+            error:errorDetail,detail:{part_index:index,reason:'permanent_image_preflight'}});
+        } catch (failure) { console.warn('QQ attachment skip diagnostic:',failure.message); }
+        console.warn(`QQ 图片预检无法自动处理，Discord ${message.source_message_id} 第 ${index + 1} 段已记录并停止重试：${errorDetail}`);
+        return 'skipped_attachment';
+      }
       record(key,index,part.type,message,rateLimited ? 'rate_limited' : preflight ? 'failed_preflight' : 'unknown',
         {httpStatus:error.httpStatus,platformCode:error.platformCode,error:errorDetail},context);
       if (rateLimited) {
