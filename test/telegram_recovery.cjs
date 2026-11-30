@@ -75,15 +75,50 @@ test('private notification failures retry with a five minute cooldown and stop a
   assert.equal(attempts,3);
 });
 
-test('a connection repaired between supervisor ticks still generates one recovery notice',async t => {
+test('a short connection failure repaired between supervisor ticks remains silent',async t => {
   const f = fixture(t);
   fs.unlinkSync(f.file);
   fs.writeFileSync(path.join(f.root,'telegram','connection-recovery.json'),JSON.stringify({
     id:f.packet.id,state:'recovered',recovered_at:iso,attempts:1}));
   await notifyTelegram(f.options);
   await notifyTelegram(f.options);
-  assert.deepEqual(f.sent.map(item => item.kind),['recovered']);
-  assert.match(f.sent[0].content,/重建连接/);
+  assert.deepEqual(f.sent,[]);
+});
+
+test('connection alerts wait two minutes, suppress duplicate network handoffs and pair recovery once',async t => {
+  const f = fixture(t);
+  const network = buildHandoff(null,'telegram',f.observation,{
+    a:{role:'telegram',code:'SOURCE_SCAN_ERROR',category:'NETWORK',first_seen_at:iso}},iso);
+  fs.writeFileSync(f.file,JSON.stringify(network));
+  const recoveryFile = path.join(f.root,'telegram','connection-recovery.json');
+  const recovery = {id:'telegram-11111111-1111-1111-1111-111111111111',state:'retrying',started_at:iso,attempts:1};
+  fs.writeFileSync(recoveryFile,JSON.stringify(recovery));
+  await notifyTelegram(f.options);
+  await notifyTelegram({...f.options,now:now+119999});
+  assert.equal(f.sent.length,0);
+  await notifyTelegram({...f.options,now:now+120000});
+  await notifyTelegram({...f.options,now:now+180000});
+  assert.deepEqual(f.sent.map(item => [item.id,item.kind]),[[recovery.id,'opened']]);
+  fs.writeFileSync(f.file,JSON.stringify(buildHandoff(network,'telegram',{...f.observation,state:'HEALTHY'}, {}, iso)));
+  fs.writeFileSync(recoveryFile,JSON.stringify({...recovery,state:'recovered',recovered_at:iso}));
+  await notifyTelegram({...f.options,now:now+240000});
+  await notifyTelegram({...f.options,now:now+300000});
+  assert.deepEqual(f.sent.map(item => item.kind),['opened','recovered']);
+});
+
+test('a short supervisor fault stays silent and failed delivery never produces a recovery-only notice',async t => {
+  const f = fixture(t);
+  fs.writeFileSync(f.file,JSON.stringify({...f.packet,first_seen_at:iso}));
+  await notifyTelegram({...f.options,now:now+119999});
+  assert.equal(f.sent.length,0);
+  const recoveryFile = path.join(f.root,'telegram','connection-recovery.json');
+  fs.unlinkSync(f.file);
+  const recovery = {id:f.packet.id,state:'retrying',started_at:old};
+  fs.writeFileSync(recoveryFile,JSON.stringify(recovery));
+  await notifyTelegram({...f.options,send:async () => false});
+  fs.writeFileSync(recoveryFile,JSON.stringify({...recovery,state:'recovered',recovered_at:iso}));
+  await notifyTelegram(f.options);
+  assert.equal(f.sent.length,0);
 });
 
 test('paused or uncertain inspection never sends or falsely announces a recovery',async t => {

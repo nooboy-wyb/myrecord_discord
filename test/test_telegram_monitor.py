@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts" / "telegram"))
 from archive import Archive
-from monitor import monitor, monitor_lock, monitor_round, read_sources
+from monitor import CachedChannelResolver, monitor, monitor_lock, monitor_round, read_sources, write_status
 
 
 class MonitorTests(unittest.TestCase):
@@ -217,8 +217,12 @@ class MonitorTests(unittest.TestCase):
             with patch("monitor.REQUEST_TIMEOUT", 0.02):
                 result = asyncio.run(monitor_round(Client(), self.folder, [self.source], self.save,
                     self.normalize, resolver, validate, self.until+timedelta(hours=2)))
-            self.assertTrue(result["reconnect_required"])
+            self.assertTrue(result["retry_required"])
+            self.assertFalse(result.get("reconnect_required", False))
             self.assertEqual(result["sources"][0]["error"], "TimeoutError")
+            self.assertEqual(result["sources"][0]["error_stage"],
+                             "resolve_channel" if resolver is stalled_resolve else "read_messages")
+            self.assertGreaterEqual(result["sources"][0]["error_elapsed_ms"], 10)
             archive = Archive(self.folder)
             try:
                 self.assertEqual(archive.connection.execute("SELECT scan_until FROM telegram_monitor_state").fetchone()[0],
@@ -226,7 +230,7 @@ class MonitorTests(unittest.TestCase):
             finally:
                 archive.close()
 
-    def test_timeout_replaces_client_and_marks_recovered_only_after_successful_scan(self):
+    def test_repeated_timeout_replaces_client_and_marks_recovered_only_after_successful_scan(self):
         file = self.folder/"sources.json"
         file.write_text('{"sources": []}')
         clock = [0.0]
@@ -248,14 +252,163 @@ class MonitorTests(unittest.TestCase):
             return Client(False)
         async def sleep(seconds):
             recovery = json.loads((self.folder/"connection-recovery.json").read_text())
-            self.assertEqual(recovery["state"], "retrying" if not clock[0] else "recovered")
-            clock[0] += 0.6
+            self.assertEqual(recovery["state"], "retrying" if clock[0] < 0.6 else "recovered")
+            clock[0] += 0.3
         with patch("monitor.time.monotonic", side_effect=lambda: clock[0]), patch("monitor.asyncio.sleep", side_effect=sleep), contextlib.redirect_stdout(io.StringIO()):
             asyncio.run(monitor(Client(True), self.folder, SimpleNamespace(config=file, seconds=1),
                                 self.save, self.normalize, None, client_factory=factory))
         self.assertEqual(made, [True])
         self.assertEqual(disconnected, [True, False])
         self.assertEqual(json.loads((self.folder/"connection-recovery.json").read_text())["state"], "recovered")
+
+    def test_channel_cache_expires_and_invalidates_without_repeating_resolve(self):
+        calls = []
+        async def resolve(client, peer):
+            calls.append(peer)
+            return object()
+        cached = CachedChannelResolver(resolve)
+        async def check():
+            first = await cached(None, "-1001")
+            self.assertIs(await cached(None, "-1001"), first)
+            await cached(None, "-1002")
+            cached.invalidate("-1001")
+            self.assertIsNot(await cached(None, "-1001"), first)
+            with patch("monitor.CHANNEL_CACHE_SECONDS", 0):
+                await cached(None, "-1001")
+        asyncio.run(check())
+        self.assertEqual(calls, ["-1001", "-1002", "-1001", "-1001"])
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows sharing conflict")
+    def test_status_replace_retries_short_windows_sharing_conflict_and_propagates_persistent_failure(self):
+        failure = PermissionError(13, "sharing conflict")
+        failure.winerror = 32
+        with patch("monitor.write_json_atomic", side_effect=[failure, None]) as writer, patch("monitor.time.sleep"):
+            write_status(self.folder, {"at": "test"})
+            self.assertEqual(writer.call_count, 2)
+        with patch("monitor.write_json_atomic", side_effect=failure) as writer, patch("monitor.time.sleep"):
+            with self.assertRaises(PermissionError):
+                write_status(self.folder, {"at": "test"})
+            self.assertEqual(writer.call_count, 5)
+
+    def test_single_timeout_allows_other_sources_and_retains_only_failed_checkpoint(self):
+        second = {**self.source, "peer_id": "-1002"}
+        result = self.round({"-1001": [TimeoutError()], "-1002": [self.message(1)]}, [self.source, second])
+        self.assertEqual([item["status"] for item in result["sources"]], ["error", "ok"])
+        self.assertTrue(result["retry_required"])
+        self.assertFalse(result.get("reconnect_required", False))
+        archive = Archive(self.folder)
+        try:
+            rows = archive.connection.execute("SELECT source_key FROM telegram_monitor_state").fetchall()
+            self.assertEqual(len(rows), 1)
+            self.assertTrue(rows[0][0].startswith("-1002:"))
+        finally:
+            archive.close()
+
+    def test_explicit_disconnect_requests_immediate_reconnect(self):
+        second = {**self.source, "peer_id": "-1002"}
+        result = self.round({"-1001": [ConnectionError()], "-1002": [self.message(1)]}, [self.source, second])
+        self.assertTrue(result["reconnect_required"])
+        self.assertTrue(result["retry_required"])
+        self.assertEqual(len(result["sources"]), 1)
+
+    def test_invalid_channel_error_evicts_cached_entity(self):
+        calls = []
+        async def resolve(client, peer):
+            calls.append(peer)
+            return SimpleNamespace(peer_id=peer)
+        cached = CachedChannelResolver(resolve)
+        class ChannelInvalidError(Exception):
+            pass
+        class Client:
+            async def iter_messages(self, *args, **kwargs):
+                raise ChannelInvalidError()
+                yield None
+        async def validate(*args):
+            pass
+        async def check():
+            await cached(None, "-1001")
+            result = await monitor_round(Client(), self.folder, [self.source], self.save, self.normalize,
+                                         cached, validate, self.until)
+            self.assertEqual(result["sources"][0]["error"], "ChannelInvalidError")
+            await cached(None, "-1001")
+        asyncio.run(check())
+        self.assertEqual(calls, ["-1001", "-1001"])
+
+    def test_transient_timeout_reuses_client_then_recovers_and_authorizes_only_once(self):
+        file = self.folder / "sources.json"
+        file.write_text(json.dumps({"sources": [self.source]}))
+        clock = [0.0]
+        owner = self
+        class Client:
+            auth_calls = 0
+            reads = 0
+            def is_connected(self):
+                return True
+            async def is_user_authorized(self):
+                self.auth_calls += 1
+                return True
+            async def iter_messages(self, *args, **kwargs):
+                self.reads += 1
+                if self.reads == 1:
+                    raise TimeoutError()
+                yield owner.message(1)
+        async def resolve(*args):
+            return SimpleNamespace(peer_id="-1001")
+        async def sleep(seconds):
+            clock[0] += 0.6
+        client = Client()
+        async def validate(*args):
+            pass
+        async def scan(*args):
+            return await monitor_round(*args, topic_validator=validate, until=self.until)
+        with patch("monitor.time.monotonic", side_effect=lambda: clock[0]), \
+                patch("monitor.asyncio.sleep", side_effect=sleep), patch("monitor.monitor_round", side_effect=scan), \
+                contextlib.redirect_stdout(io.StringIO()):
+            asyncio.run(monitor(client, self.folder, SimpleNamespace(config=file, seconds=1), self.save, self.normalize,
+                                resolve, client_factory=lambda: self.fail("single timeout must not replace client")))
+        self.assertEqual(client.auth_calls, 1)
+        self.assertEqual(client.reads, 2)
+        self.assertEqual(json.loads((self.folder / "connection-recovery.json").read_text())["state"], "recovered")
+
+    def test_repeated_source_timeout_rebuilds_even_while_other_sources_succeed(self):
+        file = self.folder / "sources.json"
+        file.write_text(json.dumps({"sources": [self.source, {**self.source, "peer_id": "-1002"}]}))
+        clock = [0.0]
+        made = []
+        visited = []
+        class Client:
+            def __init__(self, broken):
+                self.broken = broken
+            def is_connected(self):
+                return True
+            async def is_user_authorized(self):
+                return True
+            async def iter_messages(self, entity, **kwargs):
+                visited.append((self.broken, entity.peer_id))
+                if self.broken and entity.peer_id == "-1001":
+                    raise TimeoutError()
+                if False:
+                    yield None
+        async def resolve(client, peer):
+            return SimpleNamespace(peer_id=peer)
+        async def validate(*args):
+            pass
+        async def scan(*args):
+            return await monitor_round(*args, topic_validator=validate, until=self.until)
+        async def sleep(seconds):
+            self.assertEqual(seconds, 10)
+            clock[0] += 30
+        def factory():
+            made.append(True)
+            return Client(False)
+        with patch("monitor.time.monotonic", side_effect=lambda: clock[0]), \
+                patch("monitor.asyncio.sleep", side_effect=sleep), patch("monitor.monitor_round", side_effect=scan), \
+                contextlib.redirect_stdout(io.StringIO()):
+            asyncio.run(monitor(Client(True), self.folder, SimpleNamespace(config=file, seconds=100), self.save,
+                                self.normalize, resolve, client_factory=factory))
+        self.assertEqual(made, [True])
+        self.assertEqual(visited[:4], [(True, "-1001"), (True, "-1002"), (True, "-1001"), (True, "-1002")])
+        self.assertEqual(json.loads((self.folder / "connection-recovery.json").read_text())["state"], "recovered")
 
     def test_unauthorized_session_does_not_rebuild_or_claim_network_recovery(self):
         file = self.folder/"sources.json"

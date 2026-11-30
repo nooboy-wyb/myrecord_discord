@@ -14,6 +14,8 @@ from history import parse_until, verify_message, write_json_atomic
 REQUEST_TIMEOUT = 30
 SAVE_TIMEOUT = 90
 DISCONNECT_TIMEOUT = 10
+CHANNEL_CACHE_SECONDS = 3600
+RECONNECT_FAILURES = 2
 NETWORK_ERRNOS = {10050, 10051, 10052, 10053, 10054, 10060, 10061, 10064, 10065, 101, 104, 110, 111, 113}
 
 
@@ -23,6 +25,62 @@ def connection_failure(failure):
     if isinstance(failure, OSError):
         return failure.errno in NETWORK_ERRNOS or getattr(failure, "winerror", None) in NETWORK_ERRNOS
     return type(failure).__name__ in {"ServerError", "TimedOutError", "RpcCallFailError", "ReadCancelledError"}
+
+
+def disconnected_failure(failure):
+    return connection_failure(failure) and not isinstance(failure, TimeoutError) and type(failure).__name__ not in {
+        "ServerError", "TimedOutError", "RpcCallFailError"}
+
+
+class CachedChannelResolver:
+    def __init__(self, resolve):
+        self.resolve = resolve
+        self.entries = {}
+
+    async def __call__(self, client, peer_id):
+        cached = self.entries.get(peer_id)
+        if cached and time.monotonic() - cached[0] < CHANNEL_CACHE_SECONDS:
+            return cached[1]
+        entity = await self.resolve(client, peer_id)
+        self.entries[peer_id] = (time.monotonic(), entity)
+        return entity
+
+    def invalidate(self, peer_id):
+        self.entries.pop(peer_id, None)
+
+
+def write_status(folder, status):
+    for attempt in range(5):
+        try:
+            write_json_atomic(folder / "monitor-status.json", status)
+            return
+        except PermissionError as failure:
+            if os.name != "nt" or failure.winerror not in {5, 32} or attempt == 4:
+                raise
+            time.sleep(0.02 * (attempt+1))
+
+
+async def request(folder, status, detail, stage, operation, timeout=REQUEST_TIMEOUT):
+    changed = detail.get("stage") != stage
+    started = time.monotonic()
+    detail.update(stage=stage, stage_started_at=utc_now())
+    age = (datetime.now(timezone.utc) - parse_until(detail.get("last_progress_at", status["at"]))).total_seconds()
+    if (changed and age >= 0.5) or age >= 10:
+        status["at"] = detail["stage_started_at"]
+        detail["last_progress_at"] = status["at"]
+        write_status(folder, status)
+    try:
+        return await asyncio.wait_for(operation(), timeout)
+    except StopAsyncIteration:
+        raise
+    except Exception:
+        detail.update(error_stage=stage, error_elapsed_ms=round((time.monotonic()-started)*1000, 1))
+        raise
+    finally:
+        elapsed = round((time.monotonic()-started)*1000, 1)
+        timing = detail.setdefault("timings", {}).setdefault(stage, {"calls": 0, "total_ms": 0, "max_ms": 0})
+        timing.update(calls=timing["calls"]+1, total_ms=round(timing["total_ms"]+elapsed, 1),
+                      max_ms=max(timing["max_ms"], elapsed))
 
 
 async def disconnect(client):
@@ -106,22 +164,24 @@ async def monitor_round(client, folder, sources, save_message, normalize, resolv
             detail.update(status="scanning", started_at=utc_now(), last_progress_at=utc_now())
             status["sources"].append(detail)
             status["at"] = utc_now()
-            write_json_atomic(folder / "monitor-status.json", status)
+            write_status(folder, status)
             last_progress = time.monotonic()
             try:
                 enabled = parse_until(source["enabled_at"])
                 cursor = archive.connection.execute("SELECT scan_until FROM telegram_monitor_state WHERE source_key=?", (key,)).fetchone()
                 since = max(enabled, parse_until(cursor["scan_until"])-timedelta(minutes=2)) if cursor else enabled
                 detail.update(since=since.isoformat(), until=until.isoformat())
-                entity = await asyncio.wait_for(resolve_channel(client, source["peer_id"]), REQUEST_TIMEOUT)
-                await asyncio.wait_for(topic_validator(client, entity, source), REQUEST_TIMEOUT)
+                entity = await request(folder, status, detail, "resolve_channel",
+                                       lambda: resolve_channel(client, source["peer_id"]), REQUEST_TIMEOUT)
+                await request(folder, status, detail, "validate_topic",
+                              lambda: topic_validator(client, entity, source), REQUEST_TIMEOUT)
                 options = {"limit": None, "offset_date": until}
                 if source.get("topic_id") is not None:
                     options["reply_to"] = source["topic_id"]
                 iterator = client.iter_messages(entity, **options).__aiter__()
                 while True:
                     try:
-                        message = await asyncio.wait_for(iterator.__anext__(), REQUEST_TIMEOUT)
+                        message = await request(folder, status, detail, "read_messages", iterator.__anext__, REQUEST_TIMEOUT)
                     except StopAsyncIteration:
                         break
                     if message.date is None:
@@ -133,8 +193,8 @@ async def monitor_round(client, folder, sources, save_message, normalize, resolv
                     expected = normalize(entity, message)
                     if source.get("topic_id") is not None and expected.get("topic_id") != str(source["topic_id"]):
                         raise ValueError("Message belongs to another topic")
-                    detail["inserted"] += await asyncio.wait_for(
-                        save_message(client, archive, entity, message), SAVE_TIMEOUT)
+                    detail["inserted"] += await request(folder, status, detail, "save_message",
+                                                        lambda: save_message(client, archive, entity, message), SAVE_TIMEOUT)
                     detail["read"] += 1
                     if verify_message(archive, expected)[2]:
                         raise RuntimeError("Archive or image verification failed; checkpoint retained")
@@ -142,7 +202,7 @@ async def monitor_round(client, folder, sources, save_message, normalize, resolv
                     if time.monotonic() - last_progress >= 10:
                         status["at"] = utc_now()
                         detail["last_progress_at"] = status["at"]
-                        write_json_atomic(folder / "monitor-status.json", status)
+                        write_status(folder, status)
                         last_progress = time.monotonic()
                 with archive.connection:
                     archive.connection.execute("""INSERT INTO telegram_monitor_state VALUES (?,?,?)
@@ -152,17 +212,23 @@ async def monitor_round(client, folder, sources, save_message, normalize, resolv
             except Exception as failure:
                 detail.update(status="error", **failure_detail(failure))
                 if connection_failure(failure):
-                    status.update(reconnect_required=True, **failure_detail(failure))
+                    detail["network_error"] = True
+                    status["retry_required"] = True
+                    if disconnected_failure(failure):
+                        status.update(reconnect_required=True, **failure_detail(failure))
+                if type(failure).__name__ in {"ChannelInvalidError", "ChannelPrivateError", "PeerIdInvalidError"}:
+                    if hasattr(resolve_channel, "invalidate"):
+                        resolve_channel.invalidate(source["peer_id"])
             detail["finished_at"] = utc_now()
             status["at"] = utc_now()
-            write_json_atomic(folder / "monitor-status.json", status)
+            write_status(folder, status)
             if status.get("reconnect_required"):
                 break
     finally:
         archive.close()
     status["at"] = utc_now()
     status.update(phase="idle", round_finished_at=status["at"])
-    write_json_atomic(folder / "monitor-status.json", status)
+    write_status(folder, status)
     return status
 
 
@@ -172,44 +238,77 @@ async def monitor(client, folder, args, save_message, normalize, resolve_channel
     recovery_file = folder / "connection-recovery.json"
     recovery = json.loads(recovery_file.read_text(encoding="utf-8")) if recovery_file.exists() else None
     failures = 0
+    stalled_failures = 0
+    source_failures = {}
+    resolver = CachedChannelResolver(resolve_channel)
+    authorized = False
     with monitor_lock(folder):
         try:
             while deadline is None or time.monotonic() < deadline:
                 reconnect = False
+                retry = False
+                sources = []
+                status = {"role": "telegram-collector", "at": utc_now(), "phase": "connecting"}
                 try:
                     sources = read_sources(file)
                     if not client.is_connected():
-                        await asyncio.wait_for(client.connect(), timeout=25)
-                    if not await asyncio.wait_for(client.is_user_authorized(), REQUEST_TIMEOUT):
-                        raise PermissionError("Telegram session is unauthorized")
-                    status = await monitor_round(client, folder, sources, save_message, normalize, resolve_channel)
+                        authorized = False
+                        await request(folder, status, status, "connect", client.connect, 25)
+                    if not authorized:
+                        if not await request(folder, status, status, "authorize", client.is_user_authorized, REQUEST_TIMEOUT):
+                            raise PermissionError("Telegram session is unauthorized")
+                        authorized = True
+                    status = await monitor_round(client, folder, sources, save_message, normalize, resolver)
                     reconnect = status.get("reconnect_required", False)
+                    retry = status.get("retry_required", False)
                 except Exception as failure:
-                    status = {"role": "telegram-collector", "at": utc_now(), **failure_detail(failure)}
-                    reconnect = connection_failure(failure)
-                if reconnect:
+                    status.update(at=utc_now(), phase="idle", **failure_detail(failure))
+                    retry = connection_failure(failure)
+                    reconnect = disconnected_failure(failure)
+                failed_sources = [item for item in status.get("sources", []) if item.get("network_error")]
+                active_keys = {(item["peer_id"], item.get("topic_id")) for item in sources}
+                source_failures = {key:count for key,count in source_failures.items() if key in active_keys}
+                for item in status.get("sources", []):
+                    key = (item["peer_id"], item.get("topic_id"))
+                    source_failures[key] = source_failures.get(key, 0)+1 if item.get("network_error") else 0
+                if retry:
                     failures += 1
+                    successful_sources = any(item["status"] == "ok" for item in status.get("sources", []))
+                    stalled_failures = 0 if successful_sources else stalled_failures+1
+                    reconnect = reconnect or any(count >= RECONNECT_FAILURES for count in source_failures.values()) or (
+                        stalled_failures >= RECONNECT_FAILURES)
+                    status.update(retry_required=True, reconnect_required=reconnect, consecutive_failures=failures)
+                    failure = failed_sources[0] if failed_sources else status
                     if not recovery or recovery["state"] == "recovered":
                         recovery = {"id": "telegram-" + str(uuid.uuid4()), "state": "retrying",
-                                    "started_at": utc_now(), "attempts": 0}
+                                    "started_at": failure.get("error_at", utc_now()), "attempts": 0}
                     recovery.update(state="retrying", attempts=recovery["attempts"]+1,
-                                    error=status.get("error", "ConnectionError"), last_failure_at=utc_now())
+                                    error=failure.get("error", "ConnectionError"), last_failure_at=utc_now(),
+                                    error_stage=failure.get("error_stage"), error_elapsed_ms=failure.get("error_elapsed_ms"),
+                                    peer_id=failure.get("peer_id"), topic_id=failure.get("topic_id"),
+                                    reconnect_required=reconnect)
                     write_json_atomic(recovery_file, recovery)
                 elif (not status.get("error") and all(item["status"] == "ok" for item in status.get("sources", []))):
                     failures = 0
+                    stalled_failures = 0
                     if recovery and recovery["state"] != "recovered":
                         recovery.update(state="recovered", recovered_at=utc_now())
                         write_json_atomic(recovery_file, recovery)
-                write_json_atomic(folder / "monitor-status.json", status)
+                write_status(folder, status)
                 print(json.dumps(status, ensure_ascii=False), flush=True)
                 if reconnect:
-                    # A disconnect that cannot finish exits this worker; the supervisor owns process recovery.
                     await disconnect(client)
                     if client_factory:
                         client = client_factory()
+                    resolver = CachedChannelResolver(resolve_channel)
+                    authorized = False
+                    source_failures.clear()
+                    stalled_failures = 0
                 if deadline is not None and time.monotonic() >= deadline:
                     break
                 delay = min(60, 10 * 2 ** min(max(0, failures-1), 3))
+                if any(item["status"] == "ok" for item in status.get("sources", [])):
+                    delay = 10
                 await asyncio.sleep(min(delay, max(0, deadline-time.monotonic())) if deadline else delay)
         finally:
             await disconnect(client)

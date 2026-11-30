@@ -59,6 +59,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start_telegram.ps1
 
 运行归档、加密和时间窗口审计测试：`python -m unittest discover -s test -p 'test_telegram_*.py'`。
 
+## 常驻超时与恢复
+
+Monitor 在同一连接中缓存已解析的频道一小时；到期、客户端重建或频道标识失效后重新解析，避免每轮重复查询会话列表。授权只在客户端首次使用或重新连接时检查。
+
+单次请求保留 30 秒超时保护（保存消息最多 90 秒，图片下载最多 60 秒）。一次请求超时保留该来源原断点，继续扫描其余来源，十秒后复扫；同一来源连续两轮请求失败，或连续两轮所有来源均未成功时重建客户端，明确连接中断立即重建。存在成功来源时保持十秒扫描间隔；全部失败时按 10、20、40、60 秒退避。失败扫描不会推进断点，重扫沿用归档去重和图片核验。
+
+`monitor-status.json` 与采集 stdout 记录 `resolve_channel`、`validate_topic`、`read_messages`、`save_message` 阶段的调用次数与耗时，错误记录 `error_stage` 和 `error_elapsed_ms`；连接和授权失败同样记录阶段。底层警告增加 UTC 时间戳。诊断不记录消息正文或登录凭据。
+
+短暂失败和恢复只留记录；连接异常持续两分钟才通过 QQ 私聊告警，恢复通知仅与已成功发送的故障告警配对。同一连接异常不再同时生成巡检和连接两份告警；权限或人工处理问题仍由巡检独立报告。
+
 ## 已审核历史批量发送
 
 `send_qq_history.cjs` 从指定的汇总审计选取来源；必须通过固定窗口重复核验。先使用 `--preview`，再在内存中加载现有加密 QQ 凭据，以相同参数使用 `--send`：

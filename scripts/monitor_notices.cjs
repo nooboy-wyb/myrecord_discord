@@ -37,11 +37,15 @@ async function notifyTelegram({project,root,report,now,append = () => {},send = 
   const file = path.join(folder,'telegram-notices.json');
   const state = fs.existsSync(file) ? read(file) : {entries:{}};
   const candidates = [];
+  const recoveryFile = path.join(root,'telegram','connection-recovery.json');
+  const recovery = fs.existsSync(recoveryFile) ? read(recoveryFile) : null;
   const packetFile = path.join(folder,'handoff','telegram.json');
   if (fs.existsSync(packetFile)) {
     const packet = validatePacket(read(packetFile));
     let kind;
-    if (packet.status === 'OPEN' && (now-Date.parse(packet.first_seen_at) >= 60000
+    const connectionOnly = recovery?.state === 'retrying' && packet.issues.length > 0
+      && packet.issues.every(issue => issue.category === 'NETWORK' && ['SCAN_ERROR','SOURCE_SCAN_ERROR'].includes(issue.code));
+    if (packet.status === 'OPEN' && !connectionOnly && (now-Date.parse(packet.first_seen_at) >= 120000
         || ['RESTART_LIMITED','MANUAL_REQUIRED'].includes(packet.state)))
       kind = ['RESTART_LIMITED','MANUAL_REQUIRED','START_FAILED'].includes(packet.state) ? 'limited' : 'opened';
     if (packet.status === 'RESOLVED' && state.entries[packet.id]?.opened?.accepted) kind = 'recovered';
@@ -51,15 +55,13 @@ async function notifyTelegram({project,root,report,now,append = () => {},send = 
       : `【TG 采集告警】${packet.issues.map(issue => issue.code).join('、') || packet.state}。`
         +(kind === 'limited' ? '自动恢复受限或需要人工处理，请检查远端巡检日志。' : '巡检已发现异常，将按超时与重启策略处理；入库断点保留。')});
   }
-  const recoveryFile = path.join(root,'telegram','connection-recovery.json');
-  if (fs.existsSync(recoveryFile)) {
-    const recovery = read(recoveryFile);
-    if (recovery.state === 'retrying' || (recovery.state === 'recovered'
-        && (now-Date.parse(recovery.recovered_at) < 600000 || state.entries[recovery.id]?.opened?.accepted))) {
+  if (recovery) {
+    if ((recovery.state === 'retrying' && now-Date.parse(recovery.started_at) >= 120000)
+        || (recovery.state === 'recovered' && state.entries[recovery.id]?.opened?.accepted)) {
       const kind = recovery.state === 'recovered' ? 'recovered' : 'opened';
       candidates.push({id:recovery.id,kind,content:kind === 'recovered'
-        ? '【TG 连接恢复】此前连接中断或请求超时，现已重建连接并完成来源扫描；按原断点补采。'
-        : '【TG 连接告警】连接中断或请求超时，正在重建 Telegram 连接；入库断点保留。'});
+        ? '【TG 连接恢复】此前请求异常，现已完成全部来源扫描；按原断点补采。'
+        : '【TG 连接告警】请求异常已持续两分钟，正在重试并按需重建 Telegram 连接；入库断点保留。'});
     }
   }
   for (const notice of candidates) {

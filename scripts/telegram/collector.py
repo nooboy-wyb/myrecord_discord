@@ -293,7 +293,9 @@ def main():
         parser.error("hours must be 1..720")
     if args.topic is not None and (args.action != "history" or args.topic < 1):
         parser.error("a positive --topic is supported only for history")
-    logging.basicConfig(level=logging.WARNING)
+    logging.Formatter.converter = time.gmtime
+    logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+                        datefmt="%Y-%m-%dT%H:%M:%SZ")
     try:
         return asyncio.run(run(args))
     except KeyboardInterrupt:
