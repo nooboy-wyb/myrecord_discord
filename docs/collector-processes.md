@@ -36,7 +36,7 @@ Ctrl+C 停止所在终端的进程。也可用 `stop_qq_sender.ps1` 单独停止
 
 复制 `scripts/telegram/sources.example.json` 到 `data/telegram/sources.json`。示例包含已选的 Yekoi发言、Yekoi策略和 Yekoi → ye-koi盘中状态更新，默认全部禁用。为需要启用的来源设置 `enabled:true` 和带时区的 `enabled_at`，例如 `2026-11-25T22:00:00+08:00`。这个时间只是格式示例，实际启用时填写希望开始采集、发送的时刻。
 
-`peer_id` 区分频道/群，`topic_id` 区分群内话题；指定话题还要提供准确的 `topic_title`。不允许同一个群的整群订阅与单个话题订阅重叠。`target:TG1` 引用已有 `qq-additional-routes.json` 中的群绑定，配置中不填写 Bot 密钥。目标必须已经有 OpenID，默认要求自身的 `channel_ids` 为空；同时接收 DC 的目标须显式设置 `allow_mixed_sources:true`，并提供不重复的有效 DC 频道编号。TG2 的 RA 路由使用此配置。修改来源配置在下一轮生效；已排队的任务在发送前仍会重新检查来源是否启用和群绑定是否匹配。
+`peer_id` 区分频道/群，`topic_id` 区分群内话题；指定话题还要提供准确的 `topic_title`。不允许同一个群的整群订阅与单个话题订阅重叠。`target:TG1` 引用已有 `qq-additional-routes.json` 中的群绑定，配置中不填写 Bot 密钥。目标必须已经有 OpenID，默认要求自身的 `channel_ids` 为空；同时接收 DC 的目标须显式设置 `allow_mixed_sources:true`，并提供不重复的有效 DC 频道编号。2026-12-02 原 `TG2`（QQ 群 `1135353080`）改名为 `shx`，对应 TG 来源的 `target` 同步改名；DC 的 RA 频道改由 `RA`（QQ 群 `645052722`）独立接收，新群按该频道的 `channel_enabled_at` 从切换时刻开始发送。修改来源配置在下一轮生效；已排队的任务在发送前仍会重新检查来源是否启用和群绑定是否匹配。
 
 `scripts/qq_channels/yekoi/` 将指定话题的 QQ 标题统一为 `Yekoi盘中状态更新`，并在规划和发送前跳过已停用的 `telegram:-1003432435785:all` 来源。该发送规则不停止 TG 归档，也不影响其他来源。
 
