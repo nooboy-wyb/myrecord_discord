@@ -386,7 +386,13 @@
       || node.dataset.messageId || null;
     if (!id) return null;
     const inheritedContent = nodeId && contentId && nodeId !== contentId;
-    const body = inheritedContent ? '' : content?.innerText ?? '';
+    let body = inheritedContent ? '' : content?.innerText ?? '';
+    if (context.channel_id === '1571167749558902885') {
+      const accessories = (identityNode || node).querySelector(`[id="message-accessories-${id}"]`);
+      const cards = [...(accessories?.querySelectorAll('article[class*="embedFull"]') || [])]
+        .map(card => card.innerText.trim()).filter(Boolean);
+      if (cards.length) body = [body, ...cards].filter(value => value.trim()).join('\n\n');
+    }
     const timeEl = node.querySelector('time[datetime]');
     const sourceTimestamp = inheritedContent
       ? new Date(Number((BigInt(id) >> 22n) + 1420070400000n)).toISOString()
