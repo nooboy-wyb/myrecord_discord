@@ -7,6 +7,7 @@ const yanchi = require('../../qq_channels/yanchi/index.cjs');
 const fengxun = require('../../qq_channels/fengxun/index.cjs');
 const liuyudong = require('../../qq_channels/liuyudong/index.cjs');
 const tia = require('../../qq_channels/tia/index.cjs');
+const aoying = require('../../qq_channels/aoying/index.cjs');
 const {createManualRecovery} = require('./manual_recovery.cjs');
 const {decorateChannelLabel} = require('./channel_title_style.cjs');
 const {createOutbox} = require('./outbox.cjs');
@@ -95,7 +96,8 @@ function splitText(value, size = 1500) {
 }
 function buildParts(channelId, heading, displayBody, images) {
   if (channelId === tia.channelId) return tia.buildParts(heading,displayBody,images,splitText);
-  const chunks = splitText(displayBody, 1400);
+  const body = channelId === aoying.channelId ? aoying.displayBody(displayBody) : displayBody;
+  const chunks = splitText(body, 1400);
   if (channelId === liuyudong.channelId && images.length) {
     return [
       {type:'image',sourceUrl:images[0].source_url,content:chunks.length ? `${heading}\n${chunks[0]}` : heading},
@@ -279,7 +281,8 @@ function messageHeading(message, context = {}) {
     : context.confirmedRetry ? '｜确认补发'
     : context.history || context.replayRequestId ? '｜历史补发' : '';
   const speaker = message.channel_id === '1265882617530814535' ? `｜${speakerName(message.author_display)}` : '';
-  return `【${decorateChannelLabel(message.channel_id,label)}${history}${speaker}】\n${sourceTimeLabel(message)}`;
+  const title = message.channel_id === '1571167749558902885' ? label : decorateChannelLabel(message.channel_id,label);
+  return `【${title}${history}${speaker}】\n${sourceTimeLabel(message)}`;
 }
 async function pendingMessages() {
   const rows = [];

@@ -6,6 +6,7 @@ const vm = require('node:vm');
 const {DatabaseSync} = require('node:sqlite');
 const {test} = require('node:test');
 const liuyudong = require('../scripts/qq_channels/liuyudong/index.cjs');
+const aoying = require('../scripts/qq_channels/aoying/index.cjs');
 const {createOutbox} = require('../scripts/qq/core/outbox.cjs');
 const {resolveSourceTimestamp} = require('../scripts/qq/core/source_timestamp.cjs');
 
@@ -41,7 +42,7 @@ function fixture(t) {
   const liuModule = {exports:{}};
   vm.runInNewContext(fs.readFileSync(require.resolve('../scripts/qq_channels/liuyudong/index.cjs'),'utf8'),
     {module:liuModule,require:()=>fileSystem,Date});
-  const context = vm.createContext({crypto,path,Date,Buffer,state,setImmediate,liuyudong:liuModule.exports,
+  const context = vm.createContext({crypto,path,Date,Buffer,state,setImmediate,aoying,liuyudong:liuModule.exports,
     sourceIdentity:{check:async()=>true},
     target:{group_openid:'primary'},running:false,online:true,paused:false,
     root:'test',plannerStatus:{},planTelegram:()=>({enabled:0}),
