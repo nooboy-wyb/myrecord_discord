@@ -79,7 +79,7 @@ test('a delayed source-keyed channel coalesces edits without delaying another ch
   const sent = [];
   const queue = createOutbox({state,now:() => clock,
     identityFor:item => item.channel_id === 'zora' ? `zora-source:${item.source_message_id}` : item.content_sha256,
-    delayFor:item => item.channel_id === 'zora' ? 3_000 : 0,
+    delayFor:item => item.channel_id === 'zora' ? 2_000 : 0,
     send:async item => {sent.push([item.channel_id,item.body_raw]);return 'accepted';}});
   try {
     queue.enqueue({...message(1),channel_id:'zora',body_raw:'initial'} ,context);
@@ -89,10 +89,10 @@ test('a delayed source-keyed channel coalesces edits without delaying another ch
     clock = 5000;
     queue.enqueue({...message(1),channel_id:'zora',body_raw:'edited',content_sha256:'edited'},context);
     assert.equal(state.prepare('SELECT COUNT(*) AS n FROM sender_outbox WHERE channel_id=?').get('zora').n,1);
-    assert.equal(state.prepare('SELECT next_attempt_at FROM sender_outbox WHERE channel_id=?').get('zora').next_attempt_at,8000);
+    assert.equal(state.prepare('SELECT next_attempt_at FROM sender_outbox WHERE channel_id=?').get('zora').next_attempt_at,7000);
     await queue.drain();
     assert.deepEqual(sent,[['123','other']]);
-    clock = 8000;
+    clock = 7000;
     await queue.drain();
     assert.deepEqual(sent,[['123','other'],['zora','edited']]);
     clock = 21000;

@@ -20,7 +20,7 @@ const {planTelegram,telegramAllowed} = require('./telegram_source.cjs');
 const alerts = require('./alerts.cjs');
 const exchangeChannelId = '1265882617530814535';
 const zoraChannelId = '1582305649805631498';
-const zoraSendDelayMs = 3_000;
+const zoraSendDelayMs = 2_000;
 // Keep the retired RA ID excluded from the primary group when rescanning its archive.
 const additionalChannelIds = new Set([...yanchi.channelIds, fengxun.channelId, exchangeChannelId,
   '1381634972372308060', '1381635122989891594', '1582305649805631498']);
