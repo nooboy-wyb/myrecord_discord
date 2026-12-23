@@ -15,9 +15,12 @@ const {resolveSourceTimestamp} = require('./source_timestamp.cjs');
 const {createTimestampDiagnostics} = require('./timestamp_diagnostics.cjs');
 const {createSourceIdentityGuard} = require('./source_identity.cjs');
 const {convertWebp,imagePreflightError} = require('./image_upload.cjs');
+const {discordContentIdentity} = require('../../discord_content_identity.cjs');
 const {planTelegram,telegramAllowed} = require('./telegram_source.cjs');
 const alerts = require('./alerts.cjs');
 const exchangeChannelId = '1265882617530814535';
+const zoraChannelId = '1582305649805631498';
+const zoraSendDelayMs = 15_000;
 // Keep the retired RA ID excluded from the primary group when rescanning its archive.
 const additionalChannelIds = new Set([...yanchi.channelIds, fengxun.channelId, exchangeChannelId,
   '1381634972372308060', '1381635122989891594', '1582305649805631498']);
@@ -577,6 +580,9 @@ const manualRecovery = createManualRecovery({state,target,additionalChannelIds,a
   replayMessages,processMessage,sourceIdentity,isOnline:() => online,
   isPaused:groupOpenid => groupOpenid === target.group_openid ? paused : pausedGroups.has(groupOpenid),pauseGroup});
 const outbox = createOutbox({state,send:processMessage,
+  identityFor: message => message.channel_id === zoraChannelId
+    ? `zora-source:${message.source_message_id}` : discordContentIdentity(message),
+  delayFor: message => message.channel_id === zoraChannelId ? zoraSendDelayMs : 0,
   allowed:(message,context) => {
     if (!online) return false;
     if (context.telegram) {

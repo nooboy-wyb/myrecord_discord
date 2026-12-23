@@ -2,7 +2,8 @@ const crypto = require('node:crypto');
 const {normalizeSourceTimestamp} = require('./source_timestamp.cjs');
 const {discordContentIdentity,mergeDiscordSnapshot} = require('../../discord_content_identity.cjs');
 
-function createOutbox({state,send,allowed = () => true,onAccepted = () => {},now = Date.now}) {
+function createOutbox({state,send,allowed = () => true,onAccepted = () => {},now = Date.now,
+  identityFor = discordContentIdentity,delayFor = () => 0}) {
   state.exec(`CREATE TABLE IF NOT EXISTS sender_outbox (
     task_key TEXT PRIMARY KEY, source TEXT NOT NULL, group_openid TEXT NOT NULL,
     channel_id TEXT NOT NULL, source_message_id TEXT NOT NULL, source_timestamp TEXT NOT NULL,
@@ -23,7 +24,7 @@ function createOutbox({state,send,allowed = () => true,onAccepted = () => {},now
     const rows = state.prepare(`SELECT * FROM sender_outbox WHERE source='discord'
       AND group_openid=? AND channel_id=? AND source_message_id=? AND content_identity=?
       AND NOT (status='skipped_duplicate' AND COALESCE(error,'') LIKE 'Equivalent Discord content; retained task %')`)
-      .all(context.group_openid,message.channel_id,message.source_message_id,discordContentIdentity(message));
+        .all(context.group_openid,message.channel_id,message.source_message_id,identityFor(message,context));
     for (const row of rows) {
       row.accepted_parts = hasParts ? state.prepare("SELECT COUNT(*) AS n FROM forward_attempts WHERE task_key=? AND status='accepted'")
         .get(row.task_key).n : 0;
@@ -42,9 +43,9 @@ function createOutbox({state,send,allowed = () => true,onAccepted = () => {},now
     state.exec('BEGIN IMMEDIATE');
     let skipped = 0;
     try {
-      for (const row of state.prepare("SELECT task_key,message_json FROM sender_outbox WHERE source='discord' AND content_identity IS NULL").all()) {
+      for (const row of state.prepare("SELECT task_key,message_json,context_json FROM sender_outbox WHERE source='discord'").all()) {
         state.prepare('UPDATE sender_outbox SET content_identity=? WHERE task_key=?')
-          .run(discordContentIdentity(JSON.parse(row.message_json)),row.task_key);
+          .run(identityFor(JSON.parse(row.message_json),JSON.parse(row.context_json)),row.task_key);
       }
       const groups = state.prepare(`SELECT message_json,context_json FROM sender_outbox WHERE source='discord'
         AND content_identity IS NOT NULL GROUP BY group_openid,channel_id,source_message_id,content_identity HAVING COUNT(*)>1`).all();
@@ -101,9 +102,11 @@ function createOutbox({state,send,allowed = () => true,onAccepted = () => {},now
   }
   function enqueue(message,context) {
     message = normalizeSourceTimestamp(message);
-    const identity = discordContentIdentity(message);
+    const identity = identityFor(message,context);
     const equivalent = equivalents(message,context)[0];
     const key = equivalent?.task_key || taskKey(message,context);
+    const delay = Math.max(0,Number(delayFor(message,context)) || 0);
+    const nextAttemptAt = delay ? now() + delay : 0;
     if (equivalent) {
       const previous = JSON.parse(equivalent.message_json);
       // Replanning visits old archives too: preserve the newest usable snapshot.
@@ -112,14 +115,17 @@ function createOutbox({state,send,allowed = () => true,onAccepted = () => {},now
       message.content_sha256 = previous.content_sha256;
     }
     state.prepare(`INSERT INTO sender_outbox
-      (task_key,source,group_openid,channel_id,source_message_id,source_timestamp,message_json,context_json,status,updated_at,content_identity)
-      VALUES (?,?,?,?,?,?,?,?,'queued',?,?) ON CONFLICT(task_key) DO UPDATE SET
-      next_attempt_at=CASE WHEN sender_outbox.message_json<>excluded.message_json THEN 0 ELSE sender_outbox.next_attempt_at END,
+      (task_key,source,group_openid,channel_id,source_message_id,source_timestamp,message_json,context_json,status,next_attempt_at,updated_at,content_identity)
+      VALUES (?,?,?,?,?,?,?,?,'queued',?,?,?) ON CONFLICT(task_key) DO UPDATE SET
+      next_attempt_at=CASE WHEN sender_outbox.message_json<>excluded.message_json
+        THEN CASE WHEN excluded.next_attempt_at>0
+          THEN MAX(sender_outbox.next_attempt_at,excluded.next_attempt_at) ELSE 0 END
+        ELSE sender_outbox.next_attempt_at END,
       source_timestamp=excluded.source_timestamp,message_json=excluded.message_json,context_json=excluded.context_json
       WHERE sender_outbox.status IN ('queued','deferred')`)
       .run(key,message.source_message_id.startsWith('telegram:') ? 'telegram' : 'discord',context.group_openid,
         message.channel_id,message.source_message_id,message.source_timestamp,
-        JSON.stringify(message),JSON.stringify(context),new Date(now()).toISOString(),identity);
+        JSON.stringify(message),JSON.stringify(context),nextAttemptAt,new Date(now()).toISOString(),identity);
     return key;
   }
   async function drain(limit = 100) {
