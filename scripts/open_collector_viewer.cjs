@@ -90,7 +90,7 @@ if (Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort 8770 -State Listen -
       response.writeHead(403);response.end();return;
     }
     const pathname = new URL(request.url,origin).pathname;
-    if (!['GET','HEAD'].includes(request.method) || !(/^\/(?:index\.html|app\.js|live-data\.js|styles\.css|assets\/mark\.svg)?$/.test(pathname)
+    if (!['GET','HEAD'].includes(request.method) || !(/^\/(?:index\.html|people\.html|people\.js|app\.js|live-data\.js|styles\.css|assets\/mark\.svg)?$/.test(pathname)
         || pathname === '/viewer/v1/snapshot' || /^\/viewer\/v1\/attachments\/(?:tg:\d+|dc:\d{4}-\d{2}-\d{2}:\d+)$/.test(pathname))) {
       response.writeHead(404);response.end();return;
     }
@@ -107,6 +107,7 @@ if (Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort 8770 -State Listen -
   server.on('error', error => {console.error(error.message);stop(1);});
   server.listen(localPort,'127.0.0.1', () => {
     console.log(`Live read-only viewer: http://127.0.0.1:${localPort}`);
+    console.log(`People board: http://127.0.0.1:${localPort}/people.html`);
     console.log('Refresh: 5 seconds. Ctrl+C closes the tunnel; remote viewer exits after 120 idle seconds.');
   });
   const ping = () => {

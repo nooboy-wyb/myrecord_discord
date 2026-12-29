@@ -84,6 +84,26 @@ class ViewerTests(unittest.TestCase):
         self.assertIsNone(accepted["enqueuedTime"])
         self.assertEqual(message["images"][0]["status"], "saved")
 
+    def test_people_grouping_and_unsigned_channels(self):
+        first = self.store.discord()[0]
+        unsigned = self.store.telegram()[0]
+        self.assertTrue(unsigned["unsigned"])
+        self.tg.execute("UPDATE telegram_messages SET payload_json=?", ('{"post_author":"  author  "}',))
+        self.tg.commit()
+        signed = self.store.telegram()[0]
+        self.assertEqual((first["author"], signed["author"]), ("author", "author"))
+        self.assertNotEqual(first["authorKey"], signed["authorKey"])
+        self.dc.execute("UPDATE discord_web_messages SET channel_id='other'")
+        self.dc.commit()
+        self.assertEqual(first["authorKey"], self.store.discord()[0]["authorKey"])
+        self.dc.execute("UPDATE discord_web_messages SET author_display=' '")
+        self.dc.commit()
+        anonymous = self.store.discord()[0]
+        self.assertTrue(anonymous["unsigned"])
+        self.dc.execute("UPDATE discord_web_messages SET channel_id='another'")
+        self.dc.commit()
+        self.assertNotEqual(anonymous["authorKey"], self.store.discord()[0]["authorKey"])
+
     def test_only_matching_version_gets_linked(self):
         self.qq.execute("UPDATE sender_outbox SET message_json=?", ('{"content_sha256":"older-version"}',))
         self.qq.commit()
@@ -135,7 +155,7 @@ class ViewerTests(unittest.TestCase):
             response = connection.getresponse()
             self.assertEqual(response.status, 401)
             response.read()
-            for name in ("/data/collector-token.txt", "/../data/collector-token.txt", "/demo-data.js"):
+            for name in ("/data/collector-token.txt", "/../data/collector-token.txt", "/demo-data.js", "/people-demo.js"):
                 connection.request("GET", name, headers={"x-viewer-token": "private-token"})
                 response = connection.getresponse()
                 self.assertEqual(response.status, 404)
@@ -144,6 +164,11 @@ class ViewerTests(unittest.TestCase):
             response = connection.getresponse()
             self.assertEqual(response.status, 200)
             self.assertIn(b'live-data.js', response.read())
+            connection.request("GET", "/people.html", headers={"x-viewer-token": "private-token"})
+            page = connection.getresponse().read()
+            self.assertIn(b'live-data.js', page)
+            self.assertIn(b'people.js', page)
+            self.assertNotIn(b'people-demo.js', page)
             connection.request("GET", "/live-data.js", headers={"x-viewer-token": "private-token"})
             response = connection.getresponse()
             self.assertEqual(response.getheader("Content-Type"), "text/javascript; charset=utf-8")

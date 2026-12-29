@@ -18,6 +18,7 @@ from urllib.parse import unquote, urlsplit
 
 SHANGHAI = timezone(timedelta(hours=8))
 ASSETS = {"/": "index.html", "/index.html": "index.html",
+          "/people.html": "people.html", "/people.js": "people.js",
           "/app.js": "app.js", "/live-data.js": "live-data.js",
           "/styles.css": "styles.css", "/assets/mark.svg": "assets/mark.svg"}
 
@@ -96,8 +97,12 @@ class ViewerStore:
         channel = row.get("channel_name") or channel_id
         if source == "telegram" and payload.get("topic_title"):
             channel += " · " + str(payload["topic_title"])
+        author = row.get("author_display") or (payload.get("post_author") if source == "telegram" else None)
+        author = author.strip() if isinstance(author, str) else ""
+        group = [source, author, None if author else channel_id]
         return {"id": identity, "source": source, "channel": channel, "channelId": channel_id,
-                "author": row.get("author_display") or "来源未记录作者",
+                "author": author or "来源未记录作者", "unsigned": not author,
+                "authorKey": hashlib.sha256(json.dumps(group).encode()).hexdigest()[:24],
                 "messageId": str(message_id), "body": row.get("body_raw") or "",
                 "sourceAt": row.get("source_timestamp"), "capturedAt": captured,
                 "sourceTime": display(row.get("source_timestamp")), "capturedTime": display(captured),
@@ -346,6 +351,8 @@ class ViewerHandler(BaseHTTPRequestHandler):
                 body = path.read_bytes()
                 if path.name == "index.html":
                     body = body.replace(b'demo-data.js', b'live-data.js')
+                elif path.name == "people.html":
+                    body = body.replace(b'people-demo.js', b'live-data.js')
                 mime = {".js": "text/javascript", ".css": "text/css", ".html": "text/html", ".svg": "image/svg+xml"}[path.suffix]
                 self.reply(200, body, mime + "; charset=utf-8")
             else:
