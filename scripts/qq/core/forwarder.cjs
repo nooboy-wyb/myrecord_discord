@@ -23,7 +23,8 @@ const zoraChannelId = '1582305649805631498';
 const zoraSendDelayMs = 2_000;
 // Keep the retired RA ID excluded from the primary group when rescanning its archive.
 const additionalChannelIds = new Set([...yanchi.channelIds, fengxun.channelId, exchangeChannelId,
-  '1381634972372308060', '1381635122989891594', '1582305649805631498']);
+  '1381634972372308060', '1381635122989891594', '1582305649805631498',
+  '1381176601802440744', '1571167749558902885']);
 
 const root = path.resolve(process.env.MUSE_DATA_DIR || path.resolve(__dirname, '..', '..', '..', 'data'));
 const target = JSON.parse(fs.readFileSync(path.join(root, 'qq-group-openid.json'), 'utf8'));
