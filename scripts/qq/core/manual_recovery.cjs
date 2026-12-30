@@ -172,15 +172,15 @@ async function processNext() {
       const item = state.prepare('SELECT status FROM replay_items WHERE request_id=? AND source_message_id=?')
         .get(request.id,message.source_message_id);
       if (item?.status !== 'pending') continue;
-      const previous = state.prepare('SELECT status,replay_request_id FROM forward_attempts WHERE group_openid=? AND source_message_id=? LIMIT 1')
-        .get(request.group_openid,message.source_message_id);
-      if (previous?.replay_request_id === request.id) {
+      const attempts = state.prepare('SELECT status,replay_request_id FROM forward_attempts WHERE group_openid=? AND source_message_id=?')
+        .all(request.group_openid,message.source_message_id);
+      if (attempts.some(previous => previous.status === 'unknown')) {
         state.prepare('UPDATE replay_items SET status=? WHERE request_id=? AND source_message_id=?')
           .run('unknown',request.id,message.source_message_id);
         blocked = true;
         break;
       }
-      if (previous) {
+      if (attempts.some(previous => previous.replay_request_id !== request.id)) {
         state.prepare('UPDATE replay_items SET status=? WHERE request_id=? AND source_message_id=?')
           .run('already_attempted',request.id,message.source_message_id);
         continue;

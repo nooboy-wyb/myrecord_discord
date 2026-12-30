@@ -3,7 +3,7 @@ const {normalizeSourceTimestamp} = require('./source_timestamp.cjs');
 const {discordContentIdentity,mergeDiscordSnapshot} = require('../../discord_content_identity.cjs');
 
 function createOutbox({state,send,allowed = () => true,onAccepted = () => {},now = Date.now,
-  identityFor = discordContentIdentity,delayFor = () => 0}) {
+  identityFor = discordContentIdentity,delayFor = () => 0,lowPriorityChannelIds = [],maxDrainMs = Infinity}) {
   state.exec(`CREATE TABLE IF NOT EXISTS sender_outbox (
     task_key TEXT PRIMARY KEY, source TEXT NOT NULL, group_openid TEXT NOT NULL,
     channel_id TEXT NOT NULL, source_message_id TEXT NOT NULL, source_timestamp TEXT NOT NULL,
@@ -129,9 +129,17 @@ function createOutbox({state,send,allowed = () => true,onAccepted = () => {},now
     return key;
   }
   async function drain(limit = 100) {
+    const startedAt = now();
+    const priority = lowPriorityChannelIds.length
+      ? `CASE WHEN channel_id IN (${lowPriorityChannelIds.map(() => '?').join(',')}) THEN 1 ELSE 0 END,` : '';
     const jobs = state.prepare(`SELECT * FROM sender_outbox WHERE status IN ('queued','deferred')
-      AND next_attempt_at<=? ORDER BY next_attempt_at,source_timestamp,task_key LIMIT ?`).all(now(),limit);
+      AND next_attempt_at<=? ORDER BY ${priority}next_attempt_at,source_timestamp,task_key LIMIT ?`)
+      .all(now(),...lowPriorityChannelIds,limit);
+    let lowPriorityProcessed = false;
     for (const job of jobs) {
+      if (now()-startedAt >= maxDrainMs) break;
+      const lowPriority = lowPriorityChannelIds.includes(job.channel_id);
+      if (lowPriority && lowPriorityProcessed) break;
       // A snapshot selected before another job completed must still pass the
       // persisted content guard immediately before any network operation.
       const live = state.prepare('SELECT status FROM sender_outbox WHERE task_key=?').get(job.task_key);
@@ -160,6 +168,7 @@ function createOutbox({state,send,allowed = () => true,onAccepted = () => {},now
           .run(now()+5000,String(error.message).slice(0,1000),job.task_key);
         continue;
       }
+      if (lowPriority) lowPriorityProcessed = true;
       state.prepare("UPDATE sender_outbox SET status='processing',attempts=attempts+1,updated_at=? WHERE task_key=?")
         .run(new Date(now()).toISOString(),job.task_key);
       try {

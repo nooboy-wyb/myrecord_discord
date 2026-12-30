@@ -123,3 +123,39 @@ test('manual preview and queue reject conflicting sources and an unconfigured ta
   assert.equal(preview().items[0].ready,false);
   assert.throws(()=>recovery.queueRecovery(exchange,'1130863739',selected),/来源频道冲突/);
 });
+
+test('manual recovery continues accepted parts after a quota deferral but still blocks uncertain parts',async t => {
+  const state = new DatabaseSync(':memory:');
+  t.after(()=>state.close());
+  state.exec(`CREATE TABLE replay_requests(id INTEGER PRIMARY KEY,channel_id TEXT,message_limit INTEGER,status TEXT,
+    created_at TEXT,completed_at TEXT,group_openid TEXT,mode TEXT);
+    CREATE TABLE replay_items(request_id INTEGER,source_message_id TEXT,content_sha256 TEXT,channel_id TEXT,source_timestamp TEXT,status TEXT);
+    CREATE TABLE forward_attempts(source_message_id TEXT,status TEXT,group_openid TEXT,replay_request_id INTEGER);
+    INSERT INTO replay_requests VALUES(1,'123',1,'pending','2026-12-30',NULL,'group','manual');
+    INSERT INTO replay_items VALUES(1,'12345','digest','123','2026-12-30','pending');`);
+  let calls=0;
+  const recovery = createManualRecovery({state,target:{group_openid:'group'},additionalChannelIds:new Set(),
+    additionalTargets:()=>[],sourceFiles:()=>[],sourceTime:()=>0,
+    replayMessages:()=>[{source_message_id:'12345',channel_id:'123'}],
+    processMessage:async()=>{
+      calls++;
+      if (calls===1) {
+        state.prepare('INSERT INTO forward_attempts VALUES (?,?,?,?)').run('12345','accepted','group',1);
+        return 'deferred';
+      }
+      return 'accepted';
+    },isOnline:()=>true,isPaused:()=>false,pauseGroup:()=>assert.fail('unexpected pause')});
+  await recovery.processNext();
+  assert.equal(recovery.recoveryStatus(1).request.status,'pending');
+  await recovery.processNext();
+  assert.equal(calls,2);
+  assert.equal(recovery.recoveryStatus(1).request.status,'complete');
+  state.exec("UPDATE replay_requests SET status='pending'; UPDATE replay_items SET status='pending'; UPDATE forward_attempts SET status='unknown'");
+  await recovery.processNext();
+  assert.equal(calls,2);
+  assert.equal(recovery.recoveryStatus(1).request.status,'blocked');
+  state.exec("UPDATE replay_requests SET status='pending'; UPDATE replay_items SET status='pending'; UPDATE forward_attempts SET status='accepted'; INSERT INTO forward_attempts VALUES('12345','unknown','group',2)");
+  await recovery.processNext();
+  assert.equal(calls,2);
+  assert.equal(recovery.recoveryStatus(1).request.status,'blocked');
+});

@@ -46,6 +46,7 @@ function fixture(t) {
     sourceIdentity:{check:async()=>true},
     target:{group_openid:'primary'},running:false,online:true,paused:false,
     root:'test',plannerStatus:{},planTelegram:()=>({enabled:0}),
+    sendBudget:{check:()=>({allowed:true})},
     fs:fileSystem,
     tia:{channelId:'tia'},fengxun:{channelId:'feng',afterSend:()=>{}},
     yanchi:{channelIds:[],fanwanChannelId:'fan',afterSend:()=>{}},
@@ -54,7 +55,11 @@ function fixture(t) {
     sourceTime:item=>resolveSourceTimestamp(item)?.time ?? NaN,liveWatermark:()=>null,isAfterLiveWatermark:()=>true,
     advanceLiveWatermark:(group,item)=>advanced.push(item.source_message_id),
     manualRecovery:{processNext:async()=>{}},messageHeading:()=> 'heading',sourceTimeLabel:()=>'',
-    post:async endpoint=>{requests.push(endpoint);return endpoint==='files'?{file_info:'file'}:{id:'accepted'};},
+    post:async (endpoint,payload,group,sendContext)=>{
+      sendContext?.beforeSend?.();
+      requests.push(endpoint);
+      return endpoint==='files'?{file_info:'file'}:{id:'accepted'};
+    },
     saveDiagnostic:event=>diagnostics.push(event),alerts:{notify:()=>{throw Error('unexpected alert');}},
     pauseGroup:()=>{throw Error('unexpected group pause');},
     console:{log:()=>{},warn:line=>warnings.push(line),error:()=>{}},
@@ -87,6 +92,49 @@ test('exhausted Liu attachments are recorded once and the next message sends in 
   assert.equal(diagnostics.length,1);
   assert.equal(warnings.length,1);
   assert.equal(requests.length,1);
+});
+
+test('local quota deferral between image upload and send stays retryable',async t=>{
+  const {state,context,api,requests} = fixture(t);
+  const item = {...message('1568956663539695801',[image('saved')]),channel_id:'exchange'};
+  let denied = true;
+  context.post = async (endpoint,payload,group,sendContext)=>{
+    if (endpoint==='messages' && payload.msg_type===7 && denied) {
+      throw Object.assign(Error('budget exhausted'),{localSendBudget:true});
+    }
+    sendContext?.beforeSend?.();
+    requests.push(endpoint);
+    return endpoint==='files'?{file_info:'file'}:{id:'accepted'};
+  };
+  assert.equal(await api.processMessage(item),'deferred');
+  assert.equal(state.prepare('SELECT status FROM forward_attempts WHERE task_key=? AND part_index=0').get(keyFor(item)).status,'accepted');
+  assert.equal(state.prepare('SELECT status FROM forward_attempts WHERE task_key=? AND part_index=1').get(keyFor(item)).status,'preparing');
+  denied = false;
+  assert.equal(await api.processMessage(item),'accepted');
+  assert.deepEqual(requests,['messages','files','files','messages']);
+});
+
+test('image caption fallback resumes after quota deferral without resending accepted text',async t=>{
+  const {state,context,api} = fixture(t);
+  const item = message('1568956663539695802',[image('saved')]);
+  let remaining=2;
+  const sent=[];
+  context.post = async (endpoint,payload,group,sendContext)=>{
+    if (endpoint==='files') return {file_info:'file'};
+    if (!remaining) throw Object.assign(Error('budget exhausted'),{localSendBudget:true});
+    remaining--;
+    sendContext?.beforeSend?.();
+    sent.push(payload.msg_type);
+    if (payload.msg_type===7 && payload.content.trim()) {
+      throw Object.assign(Error('caption rejected'),{httpStatus:400,platformCode:'22006'});
+    }
+    return {id:'accepted'};
+  };
+  assert.equal(await api.processMessage(item),'deferred');
+  assert.equal(state.prepare('SELECT status FROM forward_attempts WHERE task_key=? AND part_index=0').get(keyFor(item)+':fallback_text').status,'accepted');
+  remaining=1;
+  assert.equal(await api.processMessage(item),'accepted');
+  assert.deepEqual(sent,[7,0,7]);
 });
 
 test('restart after a confirmed segment cannot resend it when the outbox was still processing',async t=>{

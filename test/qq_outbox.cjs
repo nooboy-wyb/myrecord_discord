@@ -7,6 +7,7 @@ const vm = require('node:vm');
 const {DatabaseSync} = require('node:sqlite');
 const {createOutbox} = require('../scripts/qq/core/outbox.cjs');
 const {acquireLock} = require('../scripts/qq/core/process_lock.cjs');
+const {createSendBudget} = require('../scripts/qq/core/send_budget.cjs');
 
 const message = (id, source = 'discord') => ({channel_id:source === 'telegram' ? 'telegram:-1001:all' : '123',
   source_message_id:source === 'telegram' ? `telegram:-1001:${id}` : String(id),
@@ -166,6 +167,7 @@ test('group spacing survives a new sender instance while different groups keep i
   const postSource = source.slice(source.indexOf('async function post('),source.indexOf('function sourceFiles('));
   function sender() {
     return vm.runInNewContext(postSource+'\npost',{state,Date:Clock,target:{group_openid:'TESTGROUP'},
+      sendBudget:createSendBudget({state,now:()=>clock}),
       token:async() => 'fixture-token',lastMessageAttemptAt:new Map(),messageSpacingMs:2000,AbortSignal,
       setTimeout:(callback,delay) => {waits.push(delay);clock += delay;callback();},
       fetch:async url => {requests.push({url,at:clock});return {ok:true,json:async() => ({id:'accepted'})};}});
@@ -178,4 +180,29 @@ test('group spacing survives a new sender instance while different groups keep i
     assert.deepEqual(waits,[1500]);
     assert.deepEqual(requests.map(item => item.at),[100000,102000,102000]);
   } finally {state.close();}
+});
+
+test('priority applies before the queue limit and exchange yields after one job',async t => {
+  const state = new DatabaseSync(':memory:');
+  t.after(()=>state.close());
+  const sent = [];
+  const queue = createOutbox({state,lowPriorityChannelIds:['exchange'],
+    send:async item => {sent.push(item.channel_id);return 'accepted';}});
+  for (let index=1;index<=150;index++) queue.enqueue({...message(index),source_timestamp:'2026-11-25T00:00:00Z',channel_id:'exchange'},context);
+  queue.enqueue({...message(999,'telegram'),source_timestamp:'2026-11-25T01:00:00Z'},context);
+  await queue.drain(100);
+  assert.deepEqual(sent,['telegram:-1001:all','exchange']);
+  assert.equal(state.prepare("SELECT COUNT(*) AS n FROM sender_outbox WHERE status='queued'").get().n,149);
+});
+
+test('a drain yields for replanning once its time slice expires',async t => {
+  const state = new DatabaseSync(':memory:');
+  t.after(()=>state.close());
+  let clock=1000,sent=0;
+  const queue = createOutbox({state,now:()=>clock,maxDrainMs:5000,
+    send:async()=>{clock+=3000;sent++;return 'accepted';}});
+  for (let index=1;index<=10;index++) queue.enqueue(message(index),context);
+  await queue.drain();
+  assert.equal(sent,2);
+  assert.equal(state.prepare("SELECT COUNT(*) AS n FROM sender_outbox WHERE status='queued'").get().n,8);
 });

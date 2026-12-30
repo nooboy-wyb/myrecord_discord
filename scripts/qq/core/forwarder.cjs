@@ -11,6 +11,7 @@ const aoying = require('../../qq_channels/aoying/index.cjs');
 const {createManualRecovery} = require('./manual_recovery.cjs');
 const {decorateChannelLabel} = require('./channel_title_style.cjs');
 const {createOutbox} = require('./outbox.cjs');
+const {createSendBudget} = require('./send_budget.cjs');
 const {resolveSourceTimestamp} = require('./source_timestamp.cjs');
 const {createTimestampDiagnostics} = require('./timestamp_diagnostics.cjs');
 const {createSourceIdentityGuard} = require('./source_identity.cjs');
@@ -73,6 +74,7 @@ for (const [name, type] of [['group_openid','TEXT'],['mode','TEXT']]) {
 }
 fengxun.initialize(state);
 yanchi.initialize(state);
+const sendBudget = createSendBudget({state});
 let paused = false;
 const pausedGroups = new Set();
 const lastMessageAttemptAt = new Map();
@@ -129,13 +131,16 @@ async function token() {
   tokenExpiresAt = Date.now() + Math.max(0, Number(body.expires_in || 7200) - 120) * 1000;
   return accessToken;
 }
-async function post(endpoint, payload, groupOpenid = target.group_openid) {
+async function post(endpoint, payload, groupOpenid = target.group_openid, sendContext = {}) {
   const accessToken = await token();
   if (endpoint === 'messages') {
     const savedAttempt = state.prepare('SELECT value FROM forward_meta WHERE key=?').get(`group_attempt:${groupOpenid}`);
     const previousAt = Math.max(Number(lastMessageAttemptAt.get(groupOpenid) || 0),Number(savedAttempt?.value || 0));
     const wait = Math.max(0,previousAt + messageSpacingMs - Date.now());
     if (wait) await new Promise(resolve => setTimeout(resolve,wait));
+    const budget = sendBudget.reserve(sendContext.channelId);
+    if (!budget.allowed) throw Object.assign(Error('QQ local send budget deferred'),{localSendBudget:true,retryAt:budget.retry_at});
+    sendContext.beforeSend?.();
     lastMessageAttemptAt.set(groupOpenid,Date.now());
     state.prepare(`INSERT INTO forward_meta(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`)
       .run(`group_attempt:${groupOpenid}`,String(Date.now()));
@@ -484,8 +489,8 @@ async function processMessage(message, context = {}) {
         : `QQ 目标群 ${groupOpenid === target.group_openid ? '主群' : '附加群'} 转发已暂停：第 ${index + 1} 段存在未确认记录，请人工核查后处理。`);
       return 'unknown';
     }
-    // Only /messages can create a group message; uploading with srv_send_msg:false is safe to repeat.
-    record(key,index,part.type,message,part.type === 'image' ? 'preparing' : 'unknown',{},context);
+    if (!sendBudget.check(message.channel_id).allowed) return 'deferred';
+    record(key,index,part.type,message,'preparing',{},context);
     let qqMessageStarted = false;
     let imageUploadStarted = false;
     try {
@@ -513,27 +518,53 @@ async function processMessage(message, context = {}) {
         payload = {msg_type: 7,content:part.content || ' ',media: {file_info: uploaded.file_info}};
       }
       let sent;
-      try {
-        if (part.type === 'image') record(key,index,part.type,message,'unknown',{},context);
+      const sendContext = {channelId:message.channel_id,beforeSend:() => {
+        record(key,index,part.type,message,'unknown',{},context);
         qqMessageStarted = true;
-        sent = await post('messages', payload, groupOpenid);
+      }};
+      const fallbackKey = `${key}:fallback_text`;
+      let fallback = message.channel_id === liuyudong.channelId && index === 0 && part.type === 'image'
+        ? state.prepare('SELECT status FROM forward_attempts WHERE task_key=? AND part_index=0').get(fallbackKey) : null;
+      if (!fallback) {
+        try { sent = await post('messages', payload, groupOpenid,sendContext); }
+        catch (error) {
+          const canSplit = message.channel_id === liuyudong.channelId && index === 0 && part.type === 'image'
+            && part.content?.trim() && error.httpStatus === 400
+            && ['22006','40011000'].includes(error.platformCode);
+          if (!canSplit) throw error;
+          record(key,index,part.type,message,'preparing',{},context);
+          qqMessageStarted = false;
+          record(fallbackKey,0,'text',message,'preparing',{},context);
+          fallback = {status:'preparing'};
+        }
       }
-      catch (error) {
-        const canSplit = message.channel_id === liuyudong.channelId && index === 0 && part.type === 'image'
-          && part.content?.trim() && error.httpStatus === 400
-          && ['22006','40011000'].includes(error.platformCode);
-        if (!canSplit) throw error;
-        const fallbackKey = `${key}:fallback_text`;
-        record(fallbackKey,0,'text',message,'unknown',{},context);
-        const fallbackText = await post('messages',{msg_type:0,content:part.content},groupOpenid);
-        if (!fallbackText.id) throw Error('QQ fallback text returned no message ID');
-        record(fallbackKey,0,'text',message,'accepted',{platformId:fallbackText.id},context);
-        sent = await post('messages',{msg_type:7,content:' ',media:payload.media},groupOpenid);
+      if (fallback) {
+        if (fallback.status === 'unknown') return 'unknown';
+        if (fallback.status !== 'accepted') {
+          let fallbackText;
+          try {
+            fallbackText = await post('messages',{msg_type:0,content:part.content},groupOpenid,
+              {channelId:message.channel_id,beforeSend:() => {
+                record(fallbackKey,0,'text',message,'unknown',{},context);
+                qqMessageStarted = true;
+              }});
+          } catch (error) {
+            if (qqMessageStarted && error.platformCode === '40034100' && error.httpStatus === 400) {
+              record(fallbackKey,0,'text',message,'rate_limited',{},context);
+            }
+            throw error;
+          }
+          if (!fallbackText.id) throw Error('QQ fallback text returned no message ID');
+          record(fallbackKey,0,'text',message,'accepted',{platformId:fallbackText.id},context);
+        }
+        qqMessageStarted = false;
+        sent = await post('messages',{msg_type:7,content:' ',media:payload.media},groupOpenid,sendContext);
       }
       if (!sent.id) throw Error('QQ send returned no message ID');
       record(key,index,part.type,message,'accepted',{platformId: sent.id},context);
       console.log(`QQ 接受转发：Discord ${message.source_message_id}，目标群 ${groupOpenid === target.group_openid ? '主群' : '附加群'}，第 ${index + 1}/${parts.length} 段。`);
     } catch (error) {
+      if (error.localSendBudget) return 'deferred';
       // /files uses srv_send_msg:false, so only /messages can create a group message.
       const preflight = !qqMessageStarted;
       const rateLimited = error.platformCode === '40034100' && error.httpStatus === 400;
@@ -581,11 +612,13 @@ const manualRecovery = createManualRecovery({state,target,additionalChannelIds,a
   replayMessages,processMessage,sourceIdentity,isOnline:() => online,
   isPaused:groupOpenid => groupOpenid === target.group_openid ? paused : pausedGroups.has(groupOpenid),pauseGroup});
 const outbox = createOutbox({state,send:processMessage,
+  lowPriorityChannelIds:[exchangeChannelId],maxDrainMs:5000,
   identityFor: message => message.channel_id === zoraChannelId
     ? `zora-source:${message.source_message_id}` : discordContentIdentity(message),
   delayFor: message => message.channel_id === zoraChannelId ? zoraSendDelayMs : 0,
   allowed:(message,context) => {
     if (!online) return false;
+    if (!sendBudget.check(message.channel_id).allowed) return false;
     if (context.telegram) {
       try { return !pausedGroups.has(context.group_openid) && telegramAllowed(root,message,context); } catch { return false; }
     }
@@ -599,6 +632,7 @@ function health() {
   let telegramCollector = null;
   try { telegramCollector = JSON.parse(fs.readFileSync(monitorFile,'utf8')); } catch {}
   return {role:'qq-sender',online,running,planners:plannerStatus,outbox:outbox.status(),
+    send_budget:sendBudget.status(),
     timestamps:timestampDiagnostics.status(),
     telegram_collector:telegramCollector,at:new Date().toISOString()};
 }
@@ -675,15 +709,17 @@ async function tick() {
       if (request) {
         const messages = replayMessages(request);
         let sourceBlocked = false;
+        let deferred = false;
         for (const message of messages) {
           const outcome = await processMessage(message,{replayRequestId:request.id});
+          if (outcome === 'deferred') { deferred = true; break; }
           state.prepare('UPDATE replay_items SET status=? WHERE request_id=? AND source_message_id=?')
             .run(paused ? 'unknown' : outcome,request.id,message.source_message_id);
           if (outcome === 'blocked_source') { sourceBlocked = true; break; }
           if (paused) break;
         }
         if (sourceBlocked) state.prepare("UPDATE replay_requests SET status='blocked' WHERE id=?").run(request.id);
-        else if (!paused) {
+        else if (!paused && !deferred) {
           state.prepare("UPDATE replay_requests SET status='complete',completed_at=? WHERE id=?")
             .run(new Date().toISOString(),request.id);
           console.log(`频道 ${request.channel_id} 最近 ${request.message_limit} 条历史补发接口调用完成。`);

@@ -29,6 +29,7 @@ const message = {
 };
 const processMessage = vm.runInNewContext(`${source.slice(start,end)}\nprocessMessage`,{
   sourceIdentity:{check:async()=>true},
+  sendBudget:{check:()=>({allowed:true})},
   target:{group_openid:'primary'},liuyudong:{channelId:'liu'},
   fengxun:{channelId:'feng',afterSend:()=>{}},
   yanchi:{channelIds:[],fanwanChannelId:'fan',afterSend:()=>{}},
@@ -50,7 +51,8 @@ const processMessage = vm.runInNewContext(`${source.slice(start,end)}\nprocessMe
   messageHeading:()=> 'heading',
   buildParts:()=>[{type:'text',content:'heading\nchart'},
     {type:'image',sourceUrl:message.attachments[0].source_url,content:' '}],
-  post:async (endpoint,payload)=>{
+  post:async (endpoint,payload,group,sendContext)=>{
+    sendContext?.beforeSend?.();
     requests.push(endpoint);
     if (endpoint === 'files' && convertedImages) {
       assert.equal(payload.file_name,'chart.png');
