@@ -23,10 +23,12 @@ const {createAttachmentAlerts,countUploadFailure} = require('../../attachment_al
 const exchangeChannelId = '1265882617530814535';
 const zoraChannelId = '1582305649805631498';
 const zoraSendDelayMs = 2_000;
+const discordMaxAgeMs = 5 * 60_000;
+const tiaGroupNumber = '1142211154';
 // Keep the retired RA ID excluded from the primary group when rescanning its archive.
 const additionalChannelIds = new Set([...yanchi.channelIds, fengxun.channelId, exchangeChannelId,
   '1381634972372308060', '1381635122989891594', '1582305649805631498',
-  '1381176601802440744', '1571167749558902885']);
+  '1381176601802440744', '1571167749558902885','1332650386720559105']);
 
 const root = path.resolve(process.env.MUSE_DATA_DIR || path.resolve(__dirname, '..', '..', '..', 'data'));
 const imageAlerts = createAttachmentAlerts(root);
@@ -140,6 +142,7 @@ async function post(endpoint, payload, groupOpenid = target.group_openid, sendCo
     const previousAt = Math.max(Number(lastMessageAttemptAt.get(groupOpenid) || 0),Number(savedAttempt?.value || 0));
     const wait = Math.max(0,previousAt + messageSpacingMs - Date.now());
     if (wait) await new Promise(resolve => setTimeout(resolve,wait));
+    if (Date.now() > sendContext.liveDeadline) throw Object.assign(Error('Discord live window expired'),{expired:true});
     const budget = sendBudget.reserve(sendContext.channelId);
     if (!budget.allowed) throw Object.assign(Error('QQ local send budget deferred'),{localSendBudget:true,retryAt:budget.retry_at});
     sendContext.beforeSend?.();
@@ -174,6 +177,7 @@ function additionalTargets() {
     && route.group_openid !== target.group_openid
     && Array.isArray(route.channel_ids)
     && route.channel_ids.length > 0
+    && route.channel_ids.every(id => (id === tia.channelId) === (String(route.qq_group_number) === tiaGroupNumber))
     && route.channel_ids.every(id => additionalChannelIds.has(id))
     && new Set(route.channel_ids).size === route.channel_ids.length
     && Number.isFinite(Date.parse(route.enabled_at || '')));
@@ -299,16 +303,19 @@ async function pendingMessages() {
   const rows = [];
   let scannedMessages = 0;
   const startAt = state.prepare('SELECT value FROM forward_meta WHERE key=?').get('start_at').value;
+  const cutoff = Date.now() - discordMaxAgeMs;
+  const since = new Date(Math.max(Date.parse(startAt),cutoff-1000)).toISOString();
   for (const file of sourceFiles()) {
     const db = new DatabaseSync(file, {readOnly: true});
     try {
       db.exec('PRAGMA busy_timeout=5000');
       const messages = db.prepare(`SELECT id,channel_id,channel_name,author_display,source_message_id,source_timestamp,content_sha256,body_raw,attachments_json,captured_at
-        FROM discord_web_messages WHERE captured_at >= ? ORDER BY captured_at,id`).all(startAt);
+        FROM discord_web_messages WHERE captured_at >= ? ORDER BY captured_at,id`).all(since);
       for (const message of messages) {
         if (++scannedMessages % 100 === 0) await new Promise(resolve => setImmediate(resolve));
         timestampDiagnostics.inspect(message);
-        if (!Number.isFinite(sourceTime(message))) continue;
+        const publishedAt = sourceTime(message);
+        if (!Number.isFinite(publishedAt) || publishedAt < cutoff) continue;
         const attachments = attachmentFiles(db,message.id);
         rows.push({...message, attachments, file});
       }
@@ -412,6 +419,8 @@ async function processMessage(message, context = {}) {
     return 'deferred';
   }
   const groupOpenid = context.group_openid || target.group_openid;
+  if (context.replayRequestId && message.channel_id === tia.channelId && !additionalTargets().some(route =>
+    route.group_openid === groupOpenid && route.channel_ids.includes(tia.channelId))) return 'blocked_source';
   if (Date.now() < Number(groupCooldownUntil.get(groupOpenid) || 0)) return 'deferred';
   const isolateUnknown = groupOpenid !== target.group_openid || message.channel_id === liuyudong.channelId;
   const key = crypto.createHash('sha256').update(JSON.stringify([groupOpenid,message.channel_id,message.source_message_id,message.content_sha256])).digest('hex');
@@ -467,6 +476,7 @@ async function processMessage(message, context = {}) {
     return 'skipped_attachment';
   }
   for (const [index, part] of parts.entries()) {
+    if (Date.now() > context.liveDeadline) return 'expired';
     const previous = state.prepare('SELECT status,attempted_at FROM forward_attempts WHERE task_key=? AND part_index=?').get(key,index);
     if (previous?.status === 'accepted') continue;
     const pendingAttachment = part.type === 'image' && message.attachments.find(item =>
@@ -520,7 +530,7 @@ async function processMessage(message, context = {}) {
         payload = {msg_type: 7,content:part.content || ' ',media: {file_info: uploaded.file_info}};
       }
       let sent;
-      const sendContext = {channelId:message.channel_id,beforeSend:() => {
+      const sendContext = {channelId:message.channel_id,liveDeadline:context.liveDeadline,beforeSend:() => {
         record(key,index,part.type,message,'unknown',{},context);
         qqMessageStarted = true;
       }};
@@ -546,7 +556,7 @@ async function processMessage(message, context = {}) {
           let fallbackText;
           try {
             fallbackText = await post('messages',{msg_type:0,content:part.content},groupOpenid,
-              {channelId:message.channel_id,beforeSend:() => {
+              {channelId:message.channel_id,liveDeadline:context.liveDeadline,beforeSend:() => {
                 record(fallbackKey,0,'text',message,'unknown',{},context);
                 qqMessageStarted = true;
               }});
@@ -566,6 +576,7 @@ async function processMessage(message, context = {}) {
       record(key,index,part.type,message,'accepted',{platformId: sent.id},context);
       console.log(`QQ 接受转发：Discord ${message.source_message_id}，目标群 ${groupOpenid === target.group_openid ? '主群' : '附加群'}，第 ${index + 1}/${parts.length} 段。`);
     } catch (error) {
+      if (error.expired) return 'expired';
       if (error.localSendBudget) return 'deferred';
       // /files uses srv_send_msg:false, so only /messages can create a group message.
       const preflight = !qqMessageStarted;
@@ -618,6 +629,7 @@ const manualRecovery = createManualRecovery({state,target,additionalChannelIds,a
   replayMessages,processMessage,sourceIdentity,isOnline:() => online,
   isPaused:groupOpenid => groupOpenid === target.group_openid ? paused : pausedGroups.has(groupOpenid),pauseGroup});
 const outbox = createOutbox({state,send:processMessage,
+  discordMaxAgeMs,
   lowPriorityChannelIds:[exchangeChannelId],maxDrainMs:5000,
   identityFor: message => message.channel_id === zoraChannelId
     ? `zora-source:${message.source_message_id}` : discordContentIdentity(message),

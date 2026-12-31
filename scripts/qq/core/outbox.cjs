@@ -2,7 +2,7 @@ const crypto = require('node:crypto');
 const {normalizeSourceTimestamp} = require('./source_timestamp.cjs');
 const {discordContentIdentity,mergeDiscordSnapshot} = require('../../discord_content_identity.cjs');
 
-function createOutbox({state,send,allowed = () => true,onAccepted = () => {},now = Date.now,
+function createOutbox({state,send,allowed = () => true,onAccepted = () => {},now = Date.now,discordMaxAgeMs = Infinity,
   identityFor = discordContentIdentity,delayFor = () => 0,lowPriorityChannelIds = [],maxDrainMs = Infinity}) {
   state.exec(`CREATE TABLE IF NOT EXISTS sender_outbox (
     task_key TEXT PRIMARY KEY, source TEXT NOT NULL, group_openid TEXT NOT NULL,
@@ -17,7 +17,7 @@ function createOutbox({state,send,allowed = () => true,onAccepted = () => {},now
   }
   state.exec(`CREATE INDEX IF NOT EXISTS ix_outbox_content
     ON sender_outbox(group_openid,channel_id,source_message_id,content_identity);`);
-  const terminalStatuses = ['accepted','skipped_duplicate','skipped_attachment','blocked_source','unknown'];
+  const terminalStatuses = ['accepted','skipped_duplicate','skipped_attachment','blocked_source','unknown','expired'];
   const hasParts = !!state.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='forward_attempts'").get();
   function equivalents(message,context) {
     if (message.source_message_id.startsWith('telegram:')) return [];
@@ -98,7 +98,7 @@ function createOutbox({state,send,allowed = () => true,onAccepted = () => {},now
     const equivalent = equivalents(message,context)[0];
     if (equivalent) return terminalStatuses.includes(equivalent.status);
     const row = state.prepare('SELECT status FROM sender_outbox WHERE task_key=?').get(taskKey(message,context));
-    return row && ['accepted','skipped_duplicate','skipped_attachment','blocked_source','unknown'].includes(row.status);
+    return row && terminalStatuses.includes(row.status);
   }
   function enqueue(message,context) {
     message = normalizeSourceTimestamp(message);
@@ -130,10 +130,18 @@ function createOutbox({state,send,allowed = () => true,onAccepted = () => {},now
   }
   async function drain(limit = 100) {
     const startedAt = now();
+    const liveWindow = Number.isFinite(discordMaxAgeMs);
+    if (liveWindow) {
+      state.prepare(`UPDATE sender_outbox SET status='expired',next_attempt_at=0,updated_at=?
+        WHERE source='discord' AND status IN ('queued','deferred')
+          AND julianday(source_timestamp)<julianday(?)`)
+        .run(new Date(startedAt).toISOString(),new Date(startedAt-discordMaxAgeMs).toISOString());
+    }
     const priority = lowPriorityChannelIds.length
       ? `CASE WHEN channel_id IN (${lowPriorityChannelIds.map(() => '?').join(',')}) THEN 1 ELSE 0 END,` : '';
+    const newest = liveWindow ? `CASE WHEN source='discord' THEN julianday(source_timestamp) END DESC,` : '';
     const jobs = state.prepare(`SELECT * FROM sender_outbox WHERE status IN ('queued','deferred')
-      AND next_attempt_at<=? ORDER BY ${priority}next_attempt_at,source_timestamp,task_key LIMIT ?`)
+      AND next_attempt_at<=? ORDER BY ${priority}${newest}next_attempt_at,source_timestamp,task_key LIMIT ?`)
       .all(now(),...lowPriorityChannelIds,limit);
     let lowPriorityProcessed = false;
     for (const job of jobs) {
@@ -148,6 +156,14 @@ function createOutbox({state,send,allowed = () => true,onAccepted = () => {},now
       try {
         message = JSON.parse(job.message_json);
         context = JSON.parse(job.context_json);
+        if (liveWindow && job.source === 'discord') {
+          context.liveDeadline = Date.parse(job.source_timestamp) + discordMaxAgeMs;
+          if (!Number.isFinite(context.liveDeadline) || now() > context.liveDeadline) {
+            state.prepare("UPDATE sender_outbox SET status='expired',next_attempt_at=0,updated_at=? WHERE task_key=?")
+              .run(new Date(now()).toISOString(),job.task_key);
+            continue;
+          }
+        }
         if (uncertain(message,context)) {
           state.prepare("UPDATE sender_outbox SET status='unknown',updated_at=?,error=? WHERE task_key=?")
             .run(new Date(now()).toISOString(),'Another version has an uncertain send result',job.task_key);
@@ -173,7 +189,7 @@ function createOutbox({state,send,allowed = () => true,onAccepted = () => {},now
         .run(new Date(now()).toISOString(),job.task_key);
       try {
         const outcome = await send(message,context);
-        const status = ['accepted','skipped_duplicate','skipped_attachment','blocked_source','unknown'].includes(outcome) ? outcome : 'deferred';
+        const status = terminalStatuses.includes(outcome) ? outcome : 'deferred';
         state.prepare('UPDATE sender_outbox SET status=?,next_attempt_at=?,updated_at=?,error=NULL WHERE task_key=?')
           .run(status,status === 'deferred' ? now()+5000 : 0,new Date(now()).toISOString(),job.task_key);
         if (status === 'accepted' || status === 'skipped_duplicate') {

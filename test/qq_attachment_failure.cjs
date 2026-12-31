@@ -213,7 +213,7 @@ test('archive reads yield to gateway callbacks before processing the whole archi
   }
   const context = vm.createContext({DatabaseSync:FixtureDatabase,setImmediate,
     state:{prepare:()=>({get:()=>({value:'2026-11-01T00:00:00Z'})})},
-    sourceFiles:()=>['fixture'],sourceTime:()=>0,
+    sourceFiles:()=>['fixture'],sourceTime:()=>Date.now(),discordMaxAgeMs:300000,
     timestampDiagnostics:{inspect:()=>{}},
     attachmentFiles:()=>{
       if (++processed === 1) setImmediate(()=>{processedAtCallback=processed;});

@@ -79,7 +79,8 @@ test('unusable timestamps are isolated during archive reads while later valid me
   }
   const read = vm.runInNewContext(source.slice(source.indexOf('async function pendingMessages()'),
     source.indexOf('function recentMessages('))+'\npendingMessages',{
-    DatabaseSync:FixtureDatabase,setImmediate,
+    DatabaseSync:FixtureDatabase,setImmediate,discordMaxAgeMs:300000,
+    Date:class extends Date {static now(){return Date.parse('2026-11-26T04:51:20Z');}},
     state:{prepare:() => ({get:() => ({value:'2026-11-26T00:00:00Z'})})},
     sourceFiles:() => ['fixture'],sourceTime:helpers.sourceTime,attachmentFiles:() => [],
     timestampDiagnostics:{inspect:() => {}}

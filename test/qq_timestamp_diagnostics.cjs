@@ -109,6 +109,7 @@ test('archive inspection observes an unusable row and keeps later messages separ
   const read = vm.runInNewContext(source.slice(source.indexOf('async function pendingMessages()'),
     source.indexOf('function recentMessages('))+'\npendingMessages',{
     DatabaseSync:Archive,setImmediate,state:{prepare:() => ({get:() => ({value:'2026-11-26T00:00:00Z'})})},
+    discordMaxAgeMs:300000,Date:class extends Date {static now(){return Date.parse('2026-11-26T04:43:27Z');}},
     sourceFiles:() => ['fixture'],sourceTime:item => resolveSourceTimestamp(item)?.time ?? NaN,
     attachmentFiles:() => [],timestampDiagnostics:detector
   });
