@@ -26,13 +26,13 @@ function createSendBudget({state,now = Date.now}) {
     const rows = state.prepare('SELECT attempted_at,channel_id FROM qq_message_budget WHERE attempted_at>? ORDER BY attempted_at,id')
       .all(now()-windowMs);
     const exchange = rows.filter(row => row.channel_id === exchangeChannelId);
-    return {window_ms:windowMs,total:{used:rows.length,limit:200},
+    return {window_ms:windowMs,total:{used:rows.length,limit:null},
       exchange:{used:exchange.length,limit:100,spacing_ms:36_000},rows,exchangeRows:exchange};
   }
   function check(channelId) {
+    if (channelId !== exchangeChannelId) return {allowed:true,retry_at:now()};
     const current = status();
     let retryAt = now();
-    if (current.total.used >= 200) retryAt = Math.max(retryAt,current.rows[current.rows.length-200].attempted_at+windowMs);
     if (channelId === exchangeChannelId && current.exchangeRows.length) {
       retryAt = Math.max(retryAt,current.exchangeRows.at(-1).attempted_at+36_000);
       if (current.exchange.used >= 100) retryAt = Math.max(retryAt,current.exchangeRows[current.exchangeRows.length-100].attempted_at+windowMs);
