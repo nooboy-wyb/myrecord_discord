@@ -177,7 +177,7 @@ test('save failure alerts once, retries after restart and replaces a truncated o
   const digest = require('node:crypto').createHash('sha256').update('test image').digest('hex');
   const file = path.join(directory,digest+'.png');
   fs.writeFileSync(file,'truncated');
-  clock += 5000;
+  clock += 3000;
   const recovered = createAttachmentQueue(options);
   recovered.recover();await recovered.runOnce();
   assert.equal(fs.readFileSync(file,'utf8'),'test image');
@@ -192,17 +192,24 @@ test('save failure alerts once, retries after restart and replaces a truncated o
   assert.match(notifications[0],/已下载但文件保存失败/);
 });
 
-test('five retries redact network errors and persist first and final private alerts',async t=>{
+test('five retries at fixed three-second intervals redact errors and persist both alerts',async t=>{
   const {root,dbFor} = fixture(t);
   let clock=10000,refreshes=0;
   const events = [],notices = [];
   const alerts = require('../scripts/attachment_alerts.cjs').createAttachmentAlerts(root,()=>clock);
-  const queue = createAttachmentQueue({root,alerts,now:()=>clock,retryDelays:[1],onEvent:event=>events.push(event),
+  const queue = createAttachmentQueue({root,alerts,now:()=>clock,onEvent:event=>events.push(event),
     refreshProxy:async()=>{refreshes++;return 'refreshed';},
     fetchImpl:async()=>{throw Error('private URL',{cause:{code:'ECONNRESET'}});}});
   const db = dbFor();
   queue.enqueue(db,'2026-11-06',1,message('1568190318510088314',[image('private')]));db.close();
-  for(let attempt=0;attempt<8;attempt++){clock++;await queue.runOnce();}
+  await queue.runOnce();
+  for (let retry=1;retry<=5;retry++) {
+    clock += 2999;
+    await queue.runOnce();assert.equal(events.length,retry);
+    clock++;
+    await queue.runOnce();assert.equal(events.length,retry+1);
+  }
+  clock += 3000;await queue.runOnce();
   assert.equal(refreshes,5);assert.equal(events.length,6);
   assert.equal(events.at(-1).detail.error_code,'ECONNRESET');
   assert.equal(events.at(-1).code,'ATTACHMENT_DOWNLOAD_FAILED');
@@ -223,7 +230,7 @@ test('an archive transaction failure can recover without restarting the collecto
     WHEN new.status='saved' BEGIN SELECT RAISE(ABORT,'synthetic'); END;`);
   await queue.runOnce();
   db.exec('DROP TRIGGER fail_save');
-  await queue.runOnce();clock+=5000;await queue.runOnce();
+  await queue.runOnce();clock+=3000;await queue.runOnce();
   assert.equal(db.prepare('SELECT status FROM discord_web_attachment_jobs').get().status,'saved');
   db.close();
 });

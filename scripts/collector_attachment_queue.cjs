@@ -40,7 +40,7 @@ function createAttachmentQueue({root,fetchImpl = globalThis.fetch,now = Date.now
   concurrency = 3,timeoutMs = 15000,maxAttempts = 6,
   refreshProxy = fetchImpl === globalThis.fetch ? createProxyRefresh() : async () => 'unchanged',
   alerts = createAttachmentAlerts(root,now),
-  retryDelays = [5000,15000,30000,120000,300000],onEvent = () => {}}) {
+  retryDelays = [3000],onEvent = () => {}}) {
   const dates = new Set();
   const pendingWrites = new Set();
   const active = new Set();
