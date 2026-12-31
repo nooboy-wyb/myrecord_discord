@@ -447,8 +447,13 @@ async function processMessage(message, context = {}) {
   const parts = context.imageOnlyRepair
     ? images.map(item => ({type:'image',sourceUrl:item.source_url,content:'补图'}))
     : buildParts(message.channel_id,heading,displayBody,images);
+  const tiaLive = Number.isFinite(context.liveDeadline) && message.channel_id === tia.channelId;
+  const prior = tiaLive ? tia.priorReceipts(state,groupOpenid,message,splitText) : null;
+  const imageReady = part => message.attachments.some(file => file.source_url === part.sourceUrl
+    && file.status === 'saved' && file.local_path && fs.existsSync(file.local_path));
+  let waitingForImage = false;
   if (state.prepare("SELECT 1 FROM forward_attempts WHERE task_key=? AND status='skipped_attachment' LIMIT 1").get(key)) return 'skipped_attachment';
-  const failedParts = parts.flatMap((part,index) => {
+  const failedParts = tiaLive ? [] : parts.flatMap((part,index) => {
     if (part.type !== 'image') return [];
     const attachment = message.attachments.find(item => item.source_url === part.sourceUrl);
     const previous = state.prepare('SELECT status FROM forward_attempts WHERE task_key=? AND part_index=?').get(key,index);
@@ -479,6 +484,19 @@ async function processMessage(message, context = {}) {
     if (Date.now() > context.liveDeadline) return 'expired';
     const previous = state.prepare('SELECT status,attempted_at FROM forward_attempts WHERE task_key=? AND part_index=?').get(key,index);
     if (previous?.status === 'accepted') continue;
+    if (tiaLive && (!previous || ['preparing','failed_preflight'].includes(previous.status))) {
+      if (part.type === 'text' && (prior.text.has(index)
+        || (part.content === heading && !parts.some(item => item.type === 'image' && imageReady(item))))) continue;
+      if (part.type === 'image') {
+        if (prior.hasImage(part.sourceUrl)) continue;
+        if (!imageReady(part)) {
+          if (!previous) record(key,index,'image',message,'preparing',{},context);
+          waitingForImage = true;
+          continue;
+        }
+        if (previous || prior.text.size) part.content = `【TIA｜补图】${sourceTimeLabel(message)}`;
+      }
+    }
     const pendingAttachment = part.type === 'image' && message.attachments.find(item =>
       item.source_url === part.sourceUrl && item.status === 'pending');
     if (pendingAttachment && (!previous || previous.status === 'preparing')) {
@@ -621,6 +639,7 @@ async function processMessage(message, context = {}) {
       return 'unknown';
     }
   }
+  if (waitingForImage) return 'deferred';
   fengxun.afterSend(state, key, message, fengxunResult);
   yanchi.afterSend(state, key, message, fanwanResult);
   return 'accepted';
@@ -715,8 +734,12 @@ async function tick() {
       }
       for (const route of routes) {
         if (pausedGroups.has(route.group_openid)) continue;
-        if (!routeAcceptsMessage(route,message)
-          || !liveMessageEligible(route.group_openid,message,startupFloor)) continue;
+        if (!routeAcceptsMessage(route,message)) continue;
+        if (!liveMessageEligible(route.group_openid,message,startupFloor)) {
+          if (message.channel_id !== tia.channelId || !JSON.parse(message.attachments_json).some(tia.isImage)
+            || outbox.terminal(message,{group_openid:route.group_openid})
+            || !tia.priorReceipts(state,route.group_openid,message,splitText).text.size) continue;
+        }
         if (unresolvedAdditional.get(route.group_openid).has(message.source_message_id)
           || repairedAdditional.get(route.group_openid).has(message.source_message_id)) continue;
         outbox.enqueue(message,{group_openid:route.group_openid});

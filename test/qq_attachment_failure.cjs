@@ -7,6 +7,7 @@ const {DatabaseSync} = require('node:sqlite');
 const {test} = require('node:test');
 const liuyudong = require('../scripts/qq_channels/liuyudong/index.cjs');
 const aoying = require('../scripts/qq_channels/aoying/index.cjs');
+const tia = require('../scripts/qq_channels/tia/index.cjs');
 const {createOutbox} = require('../scripts/qq/core/outbox.cjs');
 const {resolveSourceTimestamp} = require('../scripts/qq/core/source_timestamp.cjs');
 
@@ -49,7 +50,7 @@ function fixture(t) {
     root:'test',plannerStatus:{},planTelegram:()=>({enabled:0}),
     sendBudget:{check:()=>({allowed:true})},
     fs:fileSystem,
-    tia:{channelId:'tia'},fengxun:{channelId:'feng',afterSend:()=>{}},
+    tia,fengxun:{channelId:'feng',afterSend:()=>{}},
     yanchi:{channelIds:[],fanwanChannelId:'fan',afterSend:()=>{}},
     groupCooldownUntil:new Map(),rateLimitCooldownMs:120000,pausedGroups:new Set(),reportedUnconfirmed:new Set(),
     primaryControl:()=>({}),primaryAcceptsMessage:()=>true,additionalTargets:()=>[],pendingMessages:()=>messages,
@@ -70,6 +71,75 @@ function fixture(t) {
     onAccepted:(item)=>advanced.push(item.source_message_id)});
   return {state,context,api,messages,requests,diagnostics,warnings,advanced};
 }
+
+function tiaFixture(t) {
+  const base = fixture(t);
+  const {context,api,state} = base;
+  const sent = [];
+  context.primaryAcceptsMessage = () => false;
+  context.additionalTargets = () => [{group_openid:'tia-test'}];
+  context.routeAcceptsMessage = () => true;
+  context.outbox = createOutbox({state,send:api.processMessage,discordMaxAgeMs:300000});
+  const post = context.post;
+  context.post = async (endpoint,payload,group,options) => {
+    assert.equal(group,'tia-test');
+    if (endpoint === 'messages') sent.push(payload.content);
+    return post(endpoint,payload,group,options);
+  };
+  return {...base,sent};
+}
+
+test('TIA sends text and ready pictures past exhausted downloads; recovery sends only the missing image',async t=>{
+  const {api,messages,requests,context,sent} = tiaFixture(t);
+  const second = {...image('saved'),source_url:'https://cdn.discordapp.com/attachments/1/3/second.png'};
+  const item = {...message('101',[image('failed'),second]),channel_id:tia.channelId};
+  messages.push(item);
+  await api.tick();
+  assert.deepEqual(requests,['messages','files','messages']);
+  assert.equal(sent[0],'heading\nsynthetic');
+  messages.push({...message('102'),channel_id:tia.channelId,body_raw:'next'});
+  await api.tick();
+  assert.equal(sent[2],'heading\nnext');
+  context.isAfterLiveWatermark = () => false;
+  item.attachments[0] = image('saved');
+  await api.tick();
+  await api.tick();
+  assert.deepEqual(requests,['messages','files','messages','messages','files','messages']);
+  assert.match(sent[3],/补图/);
+});
+
+test('TIA can gain images behind the watermark without repeating text or signed originals',async t=>{
+  const {api,messages,context,sent} = tiaFixture(t);
+  const item = {...message('103'),channel_id:tia.channelId,body_raw:'😀'.repeat(1401)};
+  messages.push(item);
+  await api.tick();
+  assert.equal(sent.length,2);
+  context.isAfterLiveWatermark = () => false;
+  const first = image('saved');
+  messages.push({...item,...message('103',[first]),body_raw:item.body_raw,content_sha256:'later',channel_id:tia.channelId});
+  await api.tick();
+  assert.match(sent[2],/补图/);
+  const second = {...first,source_url:'https://cdn.discordapp.com/attachments/1/3/second.png'};
+  messages.push({...message('103',[second,{...first,source_url:first.source_url+'?hm=refresh'}]),
+    channel_id:tia.channelId,body_raw:item.body_raw,content_sha256:'more'});
+  await api.tick();
+  assert.equal(sent.length,4);
+  assert.match(sent[3],/补图/);
+});
+
+test('TIA does not send a bare heading or a late image after the five minute deadline',async t=>{
+  const {api,messages,context,requests,state} = tiaFixture(t);
+  const item = {...message('104',[image('pending')]),channel_id:tia.channelId,body_raw:'No text'};
+  messages.push(item);
+  await api.tick();
+  assert.deepEqual(requests,[]);
+  item.source_timestamp = new Date(Date.now()-301000).toISOString();
+  item.attachments[0] = image('saved');
+  context.outbox.enqueue(item,{group_openid:'tia-test'});
+  await context.outbox.drain();
+  assert.equal(state.prepare('SELECT status FROM sender_outbox').get().status,'expired');
+  assert.deepEqual(requests,[]);
+});
 
 test('exhausted Liu attachments are recorded once and the next message sends in the same tick',async t=>{
   const {state,context,api,messages,requests,diagnostics,warnings,advanced} = fixture(t);
