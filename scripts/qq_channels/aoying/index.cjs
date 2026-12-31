@@ -4,6 +4,11 @@ const summaryFields = ['总保证金','总浮动收益','总已实现盈亏'];
 const positionsTitle = /^(?:📋\s*)?全部持仓\s*[｜|]/u;
 const cardTitle = /^(?:📋\s*)?(?:全部持仓|加仓|减仓|开仓|平仓)\s*[｜|]/u;
 const updateFooter = /^熬鹰当前全部持仓\s*·\s*更新时间[：:]\s*(.*)$/u;
+const signalTitle = /^(?:📋\s*)?(?:加仓|减仓|开仓|平仓)\s*[｜|]/u;
+const signalFooter = /^熬鹰交易信号\s*·\s*更新时间[：:]\s*(.*)$/u;
+const separator = '────────────';
+const priceFields = ['开仓均价','当前价格','强平价格'];
+const signalFields = ['币种','方向','实际杠杆','浮动收益'];
 
 function formatPositions(lines) {
   const positions = [];
@@ -33,8 +38,28 @@ function formatPositions(lines) {
   }
   return [lines[0].trim(),
     ...positions.flatMap(position => [position.heading,
-      ...positionFields.map(label => `${label}：${position.fields.get(label) ?? ''}`)]),
+      ...positionFields.map(label => `${label}：${position.fields.get(label) ?? ''}`),separator]),
     '账户汇总',...summaryFields.map(label => `${label}：${summary.get(label) ?? ''}`),updatedAt].join('\n');
+}
+
+function formatSignal(lines) {
+  const fields = new Map();
+  const changes = [];
+  let inChanges = false;
+  let footer = '';
+  for (const rawLine of lines.slice(1)) {
+    const line = rawLine.trim();
+    if (signalFooter.test(line)) { footer = line; inChanges = false; continue; }
+    if (line === '仓位变化') { inChanges = true; continue; }
+    if (['价格','仓位详情'].includes(line)) { inChanges = false; continue; }
+    if (!line || line === separator) continue;
+    if (inChanges) changes.push(line);
+    const field = line.match(/^([^：:]+)[：:]\s*(.*)$/u);
+    if (field) fields.set(field[1].trim(),field[2]);
+  }
+  return [lines[0].trim(),'仓位变化',...changes,'价格',
+    ...priceFields.map(label => `${label}：${fields.get(label) ?? ''}`),separator,
+    '仓位详情',...signalFields.map(label => `${label}：${fields.get(label) ?? ''}`),footer,separator].join('\n');
 }
 
 function displayBody(raw) {
@@ -43,15 +68,18 @@ function displayBody(raw) {
   const output = [];
   let changed = false;
   for (let index = 0; index < lines.length; index++) {
-    if (!positionsTitle.test(lines[index].trim())) { output.push(lines[index]); continue; }
+    const positions = positionsTitle.test(lines[index].trim());
+    const signal = signalTitle.test(lines[index].trim());
+    if (!positions && !signal) { output.push(lines[index]); continue; }
+    const footer = positions ? updateFooter : signalFooter;
     let end = index + 1;
-    while (end < lines.length && !updateFooter.test(lines[end].trim()) && !cardTitle.test(lines[end].trim())) end++;
-    if (end < lines.length && updateFooter.test(lines[end].trim())) end++;
-    output.push(formatPositions(lines.slice(index,end)));
+    while (end < lines.length && !footer.test(lines[end].trim()) && !cardTitle.test(lines[end].trim())) end++;
+    if (end < lines.length && footer.test(lines[end].trim())) end++;
+    output.push((positions ? formatPositions : formatSignal)(lines.slice(index,end)));
     index = end - 1;
     changed = true;
   }
   return changed ? output.join('\n') : body;
 }
 
-module.exports = {channelId,displayBody};
+module.exports = {channelId,displayBody,separator};
