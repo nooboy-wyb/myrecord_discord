@@ -43,6 +43,7 @@ function fixture(t) {
   vm.runInNewContext(fs.readFileSync(require.resolve('../scripts/qq_channels/liuyudong/index.cjs'),'utf8'),
     {module:liuModule,require:()=>fileSystem,Date});
   const context = vm.createContext({crypto,path,Date,Buffer,state,setImmediate,aoying,liuyudong:liuModule.exports,
+    imageAlerts:{enqueue:()=>{}},countUploadFailure:require('../scripts/attachment_alerts.cjs').countUploadFailure,
     sourceIdentity:{check:async()=>true},
     target:{group_openid:'primary'},running:false,online:true,paused:false,
     root:'test',plannerStatus:{},planTelegram:()=>({enabled:0}),
@@ -301,6 +302,23 @@ test('failure records redact URLs and are isolated by target group',async t=>{
   assert(!output.includes('https:'));
   assert(!output.includes('secret'));
   assert(!output.includes('private'));
+});
+
+test('unconfirmed uploads have five retries and never replay acknowledged text',async t=>{
+  const {state,context,api} = fixture(t);
+  const item = {...message('1568956663539695746',[image('saved')]),channel_id:'exchange'};
+  const key = keyFor(item),alerts = [];
+  api.record(key,0,'text',item,'accepted');
+  context.imageAlerts.enqueue = (source,reason,terminal)=>alerts.push(terminal);
+  let uploads = 0;
+  context.post = async endpoint => { assert.equal(endpoint,'files');uploads++;throw Error('reset'); };
+  for (let attempt=1;attempt<=6;attempt++) {
+    assert.equal(await api.processMessage(item),attempt===6?'skipped_attachment':'deferred');
+    state.prepare("UPDATE forward_attempts SET attempted_at='2020-01-01' WHERE task_key=?").run(key);
+  }
+  assert.equal(await api.processMessage(item),'skipped_attachment');
+  assert.equal(uploads,6);
+  assert.equal(alerts.at(-1),true);
 });
 
 test('attachment reads use persisted attempts and support archives without a job table',t=>{

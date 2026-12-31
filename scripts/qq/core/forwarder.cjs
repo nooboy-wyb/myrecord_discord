@@ -19,6 +19,7 @@ const {convertWebp,imagePreflightError} = require('./image_upload.cjs');
 const {discordContentIdentity} = require('../../discord_content_identity.cjs');
 const {planTelegram,telegramAllowed} = require('./telegram_source.cjs');
 const alerts = require('./alerts.cjs');
+const {createAttachmentAlerts,countUploadFailure} = require('../../attachment_alerts.cjs');
 const exchangeChannelId = '1265882617530814535';
 const zoraChannelId = '1582305649805631498';
 const zoraSendDelayMs = 2_000;
@@ -28,6 +29,7 @@ const additionalChannelIds = new Set([...yanchi.channelIds, fengxun.channelId, e
   '1381176601802440744', '1571167749558902885']);
 
 const root = path.resolve(process.env.MUSE_DATA_DIR || path.resolve(__dirname, '..', '..', '..', 'data'));
+const imageAlerts = createAttachmentAlerts(root);
 const target = JSON.parse(fs.readFileSync(path.join(root, 'qq-group-openid.json'), 'utf8'));
 const additionalRoutesFile = path.join(root, 'qq-additional-routes.json');
 const controlsFile = path.join(root, 'qq-forward-controls.json');
@@ -447,7 +449,7 @@ async function processMessage(message, context = {}) {
   });
   if (failedParts.length && !state.prepare("SELECT 1 FROM forward_attempts WHERE task_key=? AND status='unknown' LIMIT 1").get(key)) {
     const failures = failedParts.map(({index,attachment}) => ({part_index:index,attempts:attachment.download_attempts,
-      reason:/^(HTTP \d{3}|attachment download timeout|attachment download failed|image too large)$/.test(attachment.error || '')
+      reason:/^(HTTP \d{3}|attachment download timeout|attachment (download|save|archive) failed|invalid image response|image too large)$/.test(attachment.error || '')
         ? attachment.error : 'attachment download failed'}));
     const error = `Attachment download attempts exhausted: ${JSON.stringify(failures)}`;
     state.exec('BEGIN IMMEDIATE');
@@ -569,12 +571,15 @@ async function processMessage(message, context = {}) {
       const preflight = !qqMessageStarted;
       const rateLimited = error.platformCode === '40034100' && error.httpStatus === 400;
       const errorDetail = [error.message,error.cause?.code,error.cause?.message].filter(Boolean).join(' | ');
-      if (preflight && error.permanentPreflight) {
+      const imageFailure = preflight && part.type === 'image' && !context.telegram && !rateLimited;
+      const exhausted = imageFailure && !error.permanentPreflight && countUploadFailure(state,key,index) >= 6;
+      if (preflight && (error.permanentPreflight || exhausted)) {
         record(key,index,part.type,message,'skipped_attachment',{error:errorDetail},context);
+        if (imageFailure) imageAlerts.enqueue(message,exhausted ? '图片准备或上传连续失败 6 次' : '图片格式或大小不支持',true);
         try {
           saveDiagnostic({event_id:crypto.randomUUID(),at:Date.now(),code:'QQ_ATTACHMENT_SKIPPED',
             channel_id:message.channel_id,source_message_id:message.source_message_id,
-            error:errorDetail,detail:{part_index:index,reason:'permanent_image_preflight'}});
+            error:errorDetail,detail:{part_index:index,reason:exhausted?'image_retries_exhausted':'permanent_image_preflight'}});
         } catch (failure) { console.warn('QQ attachment skip diagnostic:',failure.message); }
         console.warn(`QQ 图片预检无法自动处理，Discord ${message.source_message_id} 第 ${index + 1} 段已记录并停止重试：${errorDetail}`);
         return 'skipped_attachment';
@@ -592,6 +597,7 @@ async function processMessage(message, context = {}) {
         return 'deferred';
       }
       if (preflight) {
+        if (imageFailure) imageAlerts.enqueue(message,'图片准备或上传失败',false);
         console.warn(`QQ 图片发送前${imageUploadStarted ? '上传' : '检查'}失败，Discord ${message.source_message_id} 第 ${index + 1} 段稍后重试：${errorDetail}`);
         return 'deferred';
       }
@@ -799,6 +805,10 @@ function start() {
       }).catch(error => console.error(`启动告警状态保存失败：${error.message}`));
   }
   setInterval(tick, 5000);
+  const drainImageAlerts = () => imageAlerts.drain(alerts.notify,channelLabels())
+    .catch(error => console.warn('Image alert delivery unavailable:',error.code));
+  setInterval(drainImageAlerts,5000);
+  drainImageAlerts();
   tick();
 }
 function setOnline(value) {

@@ -28,6 +28,7 @@ const message = {
     local_path:localPath,status:'saved'}]
 };
 const processMessage = vm.runInNewContext(`${source.slice(start,end)}\nprocessMessage`,{
+  imageAlerts:{enqueue:()=>{}},countUploadFailure:()=>1,
   sourceIdentity:{check:async()=>true},
   sendBudget:{check:()=>({allowed:true})},
   target:{group_openid:'primary'},liuyudong:{channelId:'liu'},

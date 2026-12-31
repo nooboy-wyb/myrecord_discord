@@ -80,7 +80,7 @@ test('download failures persist retries, survive restart, and stop at a bounded 
   const {root,dbFor} = fixture(t);
   let clock = Date.parse('2026-11-06T10:00:00Z'),calls = 0;
   const events = [];
-  const options = {root,now:()=>clock,retryDelays:[5000],
+  const options = {root,now:()=>clock,retryDelays:[5000],maxAttempts:5,
     fetchImpl:async()=>{calls++;throw Error('private signed URL must not enter diagnostics');},onEvent:e=>events.push(e)};
   let queue = createAttachmentQueue(options);
   let db = dbFor();
@@ -157,4 +157,73 @@ test('only supported HTTPS originals are downloaded and signed query keys are pr
     'https://cdn.discordapp.com/attachments/1/2/chart.png?ex=a&is=b&hm=c');
   assert.equal(originalAttachmentUrl('http://cdn.discordapp.com/attachments/1/2/chart.png'),null);
   assert.equal(originalAttachmentUrl('https://example.com/attachments/1/2/chart.png'),null);
+});
+
+test('save failure alerts once, retries after restart and replaces a truncated original',async t=>{
+  const {root,dbFor} = fixture(t);
+  const directory = path.join(root,'2026-11-06','attachments');
+  const db = dbFor(),events = [];
+  let clock = 10000;
+  const options = {root,now:()=>clock,fetchImpl:async()=>response(),onEvent:event=>events.push(event)};
+  const queue = createAttachmentQueue(options);
+  const item = message('1568190318510088314',[image('chart')]);
+  queue.enqueue(db,'2026-11-06',1,item);
+  fs.writeFileSync(directory,'file in place of directory');
+  await queue.runOnce();
+  assert.equal(events[0].detail.stage,'save');
+  assert.equal(db.prepare('SELECT local_path FROM discord_web_attachment_files').get().local_path,null);
+  fs.unlinkSync(directory);
+  fs.mkdirSync(directory);
+  const digest = require('node:crypto').createHash('sha256').update('test image').digest('hex');
+  const file = path.join(directory,digest+'.png');
+  fs.writeFileSync(file,'truncated');
+  clock += 5000;
+  const recovered = createAttachmentQueue(options);
+  recovered.recover();await recovered.runOnce();
+  assert.equal(fs.readFileSync(file,'utf8'),'test image');
+  assert.equal(db.prepare('SELECT status FROM discord_web_attachment_files').get().status,'saved');
+  assert.equal(fs.readdirSync(directory).length,1);
+  db.close();
+  const alerts = require('../scripts/attachment_alerts.cjs').createAttachmentAlerts(root,()=>clock);
+  const notifications = [];
+  const send = async (key,content)=>{notifications.push(content);return true;};
+  await alerts.drain(send,{});await alerts.drain(send,{});
+  assert.equal(notifications.length,1);
+  assert.match(notifications[0],/已下载但文件保存失败/);
+});
+
+test('five retries redact network errors and persist first and final private alerts',async t=>{
+  const {root,dbFor} = fixture(t);
+  let clock=10000,refreshes=0;
+  const events = [],notices = [];
+  const alerts = require('../scripts/attachment_alerts.cjs').createAttachmentAlerts(root,()=>clock);
+  const queue = createAttachmentQueue({root,alerts,now:()=>clock,retryDelays:[1],onEvent:event=>events.push(event),
+    refreshProxy:async()=>{refreshes++;return 'refreshed';},
+    fetchImpl:async()=>{throw Error('private URL',{cause:{code:'ECONNRESET'}});}});
+  const db = dbFor();
+  queue.enqueue(db,'2026-11-06',1,message('1568190318510088314',[image('private')]));db.close();
+  for(let attempt=0;attempt<8;attempt++){clock++;await queue.runOnce();}
+  assert.equal(refreshes,5);assert.equal(events.length,6);
+  assert.equal(events.at(-1).detail.error_code,'ECONNRESET');
+  assert.equal(events.at(-1).code,'ATTACHMENT_DOWNLOAD_FAILED');
+  await alerts.drain(async()=>false,{});
+  clock += 30000;
+  for(let attempt=0;attempt<3;attempt++) await alerts.drain(async(key,content)=>{notices.push(content);return true;},{});
+  assert.equal(notices.length,2);assert.match(notices[1],/已停止/);
+  assert(!JSON.stringify({events,notices}).includes('private'));
+});
+
+test('an archive transaction failure can recover without restarting the collector',async t=>{
+  const {root,dbFor} = fixture(t);
+  let clock=10000;
+  const queue = createAttachmentQueue({root,now:()=>clock,fetchImpl:async()=>response()});
+  const db = dbFor();
+  queue.enqueue(db,'2026-11-06',1,message('1568190318510088314',[image('archive')]));
+  db.exec(`CREATE TRIGGER fail_save BEFORE UPDATE ON discord_web_attachment_files
+    WHEN new.status='saved' BEGIN SELECT RAISE(ABORT,'synthetic'); END;`);
+  await queue.runOnce();
+  db.exec('DROP TRIGGER fail_save');
+  await queue.runOnce();clock+=5000;await queue.runOnce();
+  assert.equal(db.prepare('SELECT status FROM discord_web_attachment_jobs').get().status,'saved');
+  db.close();
 });

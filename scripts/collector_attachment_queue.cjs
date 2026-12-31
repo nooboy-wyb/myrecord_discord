@@ -3,6 +3,23 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const {DatabaseSync} = require('node:sqlite');
 const {attachmentIdentityUrl} = require('./discord_content_identity.cjs');
+const {createAttachmentAlerts} = require('./attachment_alerts.cjs');
+const {createProxyRefresh} = require('./attachment_proxy.cjs');
+
+function matchesFile(file,digest) {
+  try { return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex') === digest; }
+  catch { return false; }
+}
+
+function saveImage(file,bytes,digest) {
+  if (matchesFile(file,digest)) return;
+  const temp = `${file}.${crypto.randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(temp,bytes,{flag:'wx',flush:true});
+    if (!matchesFile(temp,digest)) throw Error('image verification failed');
+    fs.renameSync(temp,file);
+  } finally { fs.rmSync(temp,{force:true}); }
+}
 
 function originalAttachmentUrl(value) {
   const url = new URL(value);
@@ -20,9 +37,12 @@ function originalAttachmentUrl(value) {
 // Jobs live in the same daily SQLite transaction as their message. A successful
 // capture acknowledgement therefore survives a process exit before any download.
 function createAttachmentQueue({root,fetchImpl = globalThis.fetch,now = Date.now,
-  concurrency = 3,timeoutMs = 15000,maxAttempts = 5,
-  retryDelays = [5000,30000,120000,300000],onEvent = () => {}}) {
+  concurrency = 3,timeoutMs = 15000,maxAttempts = 6,
+  refreshProxy = fetchImpl === globalThis.fetch ? createProxyRefresh() : async () => 'unchanged',
+  alerts = createAttachmentAlerts(root,now),
+  retryDelays = [5000,15000,30000,120000,300000],onEvent = () => {}}) {
   const dates = new Set();
+  const pendingWrites = new Set();
   const active = new Set();
   let started = false, timer, wakeup;
   function fileFor(date) {
@@ -50,13 +70,18 @@ function createAttachmentQueue({root,fetchImpl = globalThis.fetch,now = Date.now
       ON discord_web_attachment_jobs(status,next_attempt_at);`);
     const stamp = new Date(now()).toISOString();
     for (const item of items) {
-      const existing = db.prepare('SELECT status FROM discord_web_attachment_files WHERE message_id=? AND source_url=?')
+      const existing = db.prepare('SELECT status,local_path FROM discord_web_attachment_files WHERE message_id=? AND source_url=?')
         .get(messageId,item.source_url);
-      if (existing?.status === 'saved') continue;
+      if (existing?.status === 'saved') {
+        if (existing.local_path && fs.existsSync(existing.local_path)) continue;
+        db.prepare(`UPDATE discord_web_attachment_jobs SET status='pending',attempts=0,next_attempt_at=?
+          WHERE message_id=? AND source_url=? AND status='saved'`).run(now(),messageId,item.source_url);
+        alerts.enqueue(message,'已保存的图片文件丢失',false);
+      }
       const saved = db.prepare("SELECT * FROM discord_web_attachment_files WHERE message_id=? AND status='saved'")
         .all(messageId).find(file => attachmentIdentityUrl(file.source_url) === attachmentIdentityUrl(item.source_url)
           && file.local_path && fs.existsSync(file.local_path));
-      if (saved) {
+      if (saved && matchesFile(saved.local_path,saved.sha256)) {
         db.prepare(`INSERT INTO discord_web_attachment_files(message_id,source_url,local_path,sha256,status,updated_at)
           VALUES (?,?,?,?,'saved',?) ON CONFLICT(message_id,source_url) DO UPDATE SET
           local_path=excluded.local_path,sha256=excluded.sha256,status='saved',error=NULL,updated_at=excluded.updated_at`)
@@ -122,24 +147,44 @@ function createAttachmentQueue({root,fetchImpl = globalThis.fetch,now = Date.now
   async function download(job) {
     const began = now();
     let localPath = null, digest = null, failure = null;
+    let stage = 'download',errorCode = null,proxy = 'unchanged';
     try {
+      if (job.attempts > 1) proxy = await refreshProxy();
       const response = await fetchImpl(originalAttachmentUrl(job.source_url),{signal:AbortSignal.timeout(timeoutMs)});
       if (!response.ok) throw Error(`HTTP ${response.status}`);
       if (Number(response.headers.get('content-length') || 0) > 20_000_000) throw Error('image too large');
+      stage = 'body';
       const bytes = Buffer.from(await response.arrayBuffer());
+      if (!bytes.length || /^text\/|^application\/json/i.test(response.headers.get('content-type') || '')) throw Error('invalid image response');
       if (bytes.length > 20_000_000) throw Error('image too large');
+      stage = 'save';
       digest = crypto.createHash('sha256').update(bytes).digest('hex');
       const ext = path.extname(new URL(job.source_url).pathname).toLowerCase();
       const directory = path.join(root,job.date,'attachments');
       fs.mkdirSync(directory,{recursive:true});
       localPath = path.join(directory,digest+(['.png','.jpg','.jpeg','.webp','.gif'].includes(ext)?ext:'.bin'));
-      if (!fs.existsSync(localPath)) fs.writeFileSync(localPath,bytes);
+      saveImage(localPath,bytes,digest);
     } catch (error) {
+      localPath = digest = null;
+      const code = error.cause?.code || error.code;
+      if (/^(?:E[A-Z0-9_]+|UND_ERR_[A-Z_]+)$/.test(code)) errorCode = code;
       // Do not put signed URLs, response bodies, or proxy credentials in logs.
-      failure = /^(HTTP \d{3}|image too large)$/.test(error.message) ? error.message
+      failure = stage === 'save' ? 'attachment save failed'
+        : /^(HTTP \d{3}|image too large|invalid image response)$/.test(error.message) ? error.message
         : /timeout|abort/i.test(error.name+' '+error.message) ? 'attachment download timeout'
         : 'attachment download failed';
+      if (stage === 'save') alerts.enqueue(job,'图片已下载但文件保存失败',false);
+      else if (job.attempts === 1) alerts.enqueue(job,'图片下载失败',false);
     }
+    const result = {job,began,localPath,digest,failure,stage,errorCode,proxy};
+    try { persist(result); }
+    catch (error) {
+      if (!failure) alerts.enqueue(job,'图片已下载但归档写入失败',false);
+      notify('ATTACHMENT_ARCHIVE_ERROR',job,{stage:'archive',sqlite_code:error.errcode ?? null});
+      pendingWrites.add({...result,localPath:null,digest:null,failure:'attachment archive failed',stage:'archive'});
+    }
+  }
+  function persist({job,began,localPath,digest,failure,stage,errorCode,proxy}) {
     const retry = failure && job.attempts < maxAttempts;
     const status = failure ? (retry?'retry':'failed') : 'saved';
     const nextAt = retry ? now()+retryDelays[Math.min(job.attempts-1,retryDelays.length-1)] : 0;
@@ -154,8 +199,10 @@ function createAttachmentQueue({root,fetchImpl = globalThis.fetch,now = Date.now
         WHERE message_id=? AND source_url=?`).run(status,nextAt,new Date(now()).toISOString(),job.message_id,job.source_url);
       db.exec('COMMIT');
     } finally { db.close(); }
+    if (failure && !retry) alerts.enqueue(job,`图片${stage==='archive'?'归档':stage==='save'?'保存':'下载'}失败，已尝试 ${job.attempts} 次`,true);
     notify(failure ? (retry?'ATTACHMENT_DOWNLOAD_RETRY':'ATTACHMENT_DOWNLOAD_FAILED') : 'ATTACHMENT_DOWNLOAD_SAVED',job,
-      {duration_ms:now()-began,next_attempt_at:nextAt || null,error_type:failure});
+      {duration_ms:now()-began,next_attempt_at:nextAt || null,error_type:failure,stage,error_code:errorCode,proxy,
+        attachment_id:crypto.createHash('sha256').update(attachmentIdentityUrl(job.source_url)).digest('hex').slice(0,12)});
   }
   function wake() {
     if (!started || wakeup) return;
@@ -169,20 +216,14 @@ function createAttachmentQueue({root,fetchImpl = globalThis.fetch,now = Date.now
   }
   async function runOnce() {
     const batch = [];
+    for (const result of pendingWrites) {
+      try { persist(result);pendingWrites.delete(result); }
+      catch { continue; }
+    }
     while (active.size < concurrency) {
       const job = claim();
       if (!job) break;
-      const task = download(job).catch(error => {
-        // Recover a failed database write on the next pass as well as on restart.
-        const db = new DatabaseSync(fileFor(job.date));
-        try {
-          db.exec('PRAGMA busy_timeout=5000');
-          db.prepare(`UPDATE discord_web_attachment_jobs SET status='retry',next_attempt_at=?
-          WHERE message_id=? AND source_url=? AND status='downloading'`).run(now()+30000,job.message_id,job.source_url);
-        }
-        finally { db.close(); }
-        throw error;
-      }).finally(() => {active.delete(task);wake();});
+      const task = download(job).finally(() => {active.delete(task);wake();});
       active.add(task);
       batch.push(task);
     }
