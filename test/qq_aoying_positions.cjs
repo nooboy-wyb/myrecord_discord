@@ -13,13 +13,13 @@ const raw = ['全部持仓｜1 个币种','持仓数量：1','TESTUSDT｜做空'
   '保证金：600 USDT (全仓)','实际杠杆：2.10x','强平价格：150 USDT',
   '浮动收益：-60 USDT (-10%)','已实现盈亏：0.00 USDT','账户汇总',
   '总保证金：600 USDT','总浮动收益：-60 USDT','总已实现盈亏：0.00 USDT',footer].join('\n');
-const expected = ['全部持仓｜1 个币种','TESTUSDT｜做空','币种：TESTUSDT 永续 | 全仓 | 2x',
-  '方向：做空','持仓量：12 TEST','开仓均价：100 USDT','当前价格：105 USDT',
+const expected = ['全部持仓｜1 个币种','TESTUSDT｜做空 🔴','币种：TESTUSDT 永续 | 全仓 | 2x',
+  '方向：做空 🔴','持仓量：12 TEST','开仓均价：100 USDT','当前价格：105 USDT',
   '保证金：600 USDT (全仓)','实际杠杆：2.10x','强平价格：150 USDT','已实现盈亏：0.00 USDT',
   aoying.separator,'账户汇总','总保证金：600 USDT','总浮动收益：-60 USDT','总已实现盈亏：0.00 USDT',
   '2026-12-02 10:00:01 UTC+8'].join('\n');
 const signal = '加仓｜TESTUSDT｜做空\n仓位变化\n原仓位：10 TEST\n现仓位：12 TEST\n浮动收益：-60 USDT\n熬鹰交易信号 · 更新时间：2026-12-02 10:00:01 UTC+8';
-const formattedSignal = ['加仓｜TESTUSDT｜做空','仓位变化','原仓位：10 TEST','现仓位：12 TEST','浮动收益：-60 USDT',
+const formattedSignal = ['加仓 ↑ ↑ ↑｜TESTUSDT｜做空 🔴','仓位变化','原仓位：10 TEST','现仓位：12 TEST','浮动收益：-60 USDT',
   '价格','开仓均价：','当前价格：','强平价格：',aoying.separator,'仓位详情','币种：','方向：','实际杠杆：',
   '浮动收益：-60 USDT','熬鹰交易信号 · 更新时间：2026-12-02 10:00:01 UTC+8',aoying.separator].join('\n');
 
@@ -31,7 +31,7 @@ test('position output follows the requested order and retains only the requested
 test('missing and empty values remain empty without falling back to a different field or time',() => {
   const sparse = ['全部持仓｜1 个币种','TESTUSDT｜做空','币种：TESTUSDT 永续',
     '方向：','保证金：','浮动收益：-99 USDT','总已实现盈亏：0.00 USDT'].join('\n');
-  assert.equal(aoying.displayBody(sparse),['全部持仓｜1 个币种','TESTUSDT｜做空',
+  assert.equal(aoying.displayBody(sparse),['全部持仓｜1 个币种','TESTUSDT｜做空 🔴',
     '币种：TESTUSDT 永续','方向：','持仓量：','开仓均价：','当前价格：','保证金：',
     '实际杠杆：','强平价格：','已实现盈亏：',aoying.separator,'账户汇总','总保证金：','总浮动收益：',
     '总已实现盈亏：0.00 USDT',''].join('\n'));
@@ -42,8 +42,8 @@ test('multiple positions retain their own values and missing values never bleed 
     .replace('账户汇总','OTHERUSDT｜做多\n币种：OTHERUSDT 永续\n方向：做多\n持仓量：3 OTHER\n账户汇总');
   const result = aoying.displayBody(multiple);
   assert.ok(result.includes('持仓量：12 TEST\n开仓均价：100 USDT'));
-  assert.ok(result.includes('OTHERUSDT｜做多\n币种：OTHERUSDT 永续\n方向：做多\n持仓量：3 OTHER\n开仓均价：\n当前价格：'));
-  assert.ok(result.includes('已实现盈亏：0.00 USDT\n'+aoying.separator+'\nOTHERUSDT｜做多'));
+  assert.ok(result.includes('OTHERUSDT｜做多 🟢\n币种：OTHERUSDT 永续\n方向：做多 🟢\n持仓量：3 OTHER\n开仓均价：\n当前价格：'));
+  assert.ok(result.includes('已实现盈亏：0.00 USDT\n'+aoying.separator+'\nOTHERUSDT｜做多 🟢'));
   assert.equal(result.split(aoying.separator).length-1,2);
   assert.equal(result.match(/账户汇总/gu).length,1);
   assert.ok(result.endsWith('总浮动收益：-60 USDT\n总已实现盈亏：0.00 USDT\n2026-12-02 10:00:01 UTC+8'));
@@ -70,15 +70,21 @@ test('position-change signals follow the requested fields and separators, leavin
     '仓位详情','币种：ETHUSDT 永续 | 全仓 | 10x','方向：做空','保证金：538711.02 USDT (全仓)',
     '实际杠杆：4.95x','浮动收益：-164907.87 USDT (-30.61%)','已实现盈亏：-62369.00 USDT',
     '熬鹰交易信号 · 更新时间：2026-12-31 08:27:23 UTC+8'].join('\n');
-  const result = ['减仓｜ETHUSDT｜做空','仓位变化','注意，减仓','原仓位：4568.68 ETH','现仓位：3335.14 ETH',
+  const result = ['减仓 ↓ ↓ ↓｜ETHUSDT｜做空 🔴','仓位变化','注意，减仓','原仓位：4568.68 ETH','现仓位：3335.14 ETH',
     '价格','开仓均价：1565.81 USDT','当前价格：1615.26 USDT','强平价格：1901.79 USDT',aoying.separator,
-    '仓位详情','币种：ETHUSDT 永续 | 全仓 | 10x','方向：做空','实际杠杆：4.95x',
+    '仓位详情','币种：ETHUSDT 永续 | 全仓 | 10x','方向：做空 🔴','实际杠杆：4.95x',
     '浮动收益：-164907.87 USDT (-30.61%)','熬鹰交易信号 · 更新时间：2026-12-31 08:27:23 UTC+8',aoying.separator].join('\n');
   assert.equal(aoying.displayBody(original),result);
   assert.equal(aoying.displayBody(original.replaceAll('\n','\r\n')),result);
   for (const action of ['加仓','开仓','平仓']) {
-    assert.equal(aoying.displayBody(original.replaceAll('减仓',action)),result.replaceAll('减仓',action));
+    const arrows = action === '加仓' ? ' ↑ ↑ ↑' : '';
+    assert.equal(aoying.displayBody(original.replaceAll('减仓',action)),
+      result.replace('减仓 ↓ ↓ ↓',action+arrows).replaceAll('减仓',action));
   }
+  const long = aoying.displayBody(original.replaceAll('做空','做多 🟩'));
+  assert.ok(long.startsWith('减仓 ↓ ↓ ↓｜ETHUSDT｜做多 🟢\n'));
+  assert.ok(long.includes('\n方向：做多 🟢\n'));
+  assert.ok(!long.includes('🟩'));
   const sparse=aoying.displayBody('减仓｜ETHUSDT｜做空\n价格\n当前价格：0.00 USDT\n仓位详情\n方向：');
   assert.ok(sparse.includes('开仓均价：\n当前价格：0.00 USDT\n强平价格：\n'+aoying.separator));
   assert.ok(sparse.endsWith('币种：\n方向：\n实际杠杆：\n浮动收益：\n\n'+aoying.separator));

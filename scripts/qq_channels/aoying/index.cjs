@@ -10,6 +10,16 @@ const separator = '────────────';
 const priceFields = ['开仓均价','当前价格','强平价格'];
 const signalFields = ['币种','方向','实际杠杆','浮动收益'];
 
+function markDirection(value) {
+  return value.replace(/(做空|做多)(?:\s*[🔴🟥🟢🟩])*/gu,
+    (_match,direction) => `${direction} ${direction === '做空' ? '🔴' : '🟢'}`);
+}
+
+function fieldLine(label, fields) {
+  const value = fields.get(label) ?? '';
+  return `${label}：${label === '方向' ? markDirection(value) : value}`;
+}
+
 function formatPositions(lines) {
   const positions = [];
   const summary = new Map();
@@ -37,8 +47,8 @@ function formatPositions(lines) {
     }
   }
   return [lines[0].trim(),
-    ...positions.flatMap(position => [position.heading,
-      ...positionFields.map(label => `${label}：${position.fields.get(label) ?? ''}`),separator]),
+    ...positions.flatMap(position => [markDirection(position.heading),
+      ...positionFields.map(label => fieldLine(label,position.fields)),separator]),
     '账户汇总',...summaryFields.map(label => `${label}：${summary.get(label) ?? ''}`),updatedAt].join('\n');
 }
 
@@ -57,9 +67,11 @@ function formatSignal(lines) {
     const field = line.match(/^([^：:]+)[：:]\s*(.*)$/u);
     if (field) fields.set(field[1].trim(),field[2]);
   }
-  return [lines[0].trim(),'仓位变化',...changes,'价格',
+  const heading = markDirection(lines[0].trim()).replace(/^((?:📋\s*)?)(加仓|减仓)\s*(?=[｜|])/u,
+    (_match,prefix,action) => `${prefix}${action} ${action === '加仓' ? '↑ ↑ ↑' : '↓ ↓ ↓'}`);
+  return [heading,'仓位变化',...changes,'价格',
     ...priceFields.map(label => `${label}：${fields.get(label) ?? ''}`),separator,
-    '仓位详情',...signalFields.map(label => `${label}：${fields.get(label) ?? ''}`),footer,separator].join('\n');
+    '仓位详情',...signalFields.map(label => fieldLine(label,fields)),footer,separator].join('\n');
 }
 
 function displayBody(raw) {
