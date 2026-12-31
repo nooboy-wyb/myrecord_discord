@@ -7,11 +7,13 @@ function render() { chrome.storage.local.get(['allowedChannels','channelLabels',
   const checks = d.watchdogStatus?.details || [];
   const issues = checks.filter(item => item.status !== 'healthy');
   const waitingForNew = checks.filter(item => item.status === 'healthy' && !item.liveVerifiedAt);
+  const behind = checks.filter(item => ['behind','error'].includes(item.latestView?.state));
   const patrolAge = d.lastRefreshAt ? Math.round((Date.now() - d.lastRefreshAt) / 1000) : null;
   document.getElementById('health').textContent = checks.length
     ? `后台巡检：${patrolAge === null ? '等待首次巡检' : patrolAge > 180 ? '心跳超时，请检查 Edge 扩展' : patrolAge + ' 秒前'}\n页面扫描：${checks.length - issues.length}/${checks.length} 页正常` +
       (issues.length ? '\n' + issues.map(item =>
         `${d.channelLabels?.[item.channelId] || item.channelId}：${item.status === 'recovering' ? '正在恢复' : '未恢复，稍后重试'}（第 ${item.attempt} 次）${item.error ? '；' + item.error : ''}`).join('\n') : '') +
+      (behind.length ? `\n最新位置待恢复：${behind.map(item => d.channelLabels?.[item.channelId] || item.channelId).join('、')}` : '') +
       (waitingForNew.length ? `\n等待新消息验证实时流入：${waitingForNew.map(item => d.channelLabels?.[item.channelId] || item.channelId).join('、')}` : '')
     : `后台巡检：${patrolAge === null ? '等待首次巡检' : patrolAge > 180 ? '心跳超时，请检查 Edge 扩展' : patrolAge + ' 秒前'}\n自动恢复：尚未检测到打开的采集页`;
   document.getElementById('error').textContent = [d.lastError, d.lastRefreshError,d.lastDiagnosticError,

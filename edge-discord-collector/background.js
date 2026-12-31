@@ -301,6 +301,7 @@ const periodicRefreshIntervalMs = 30 * 60_000;
 const recoveryRetryMs = 60_000;
 const recoveryPauseMs = 30 * 60_000;
 const channelFromUrl = url => url?.match(/^https:\/\/discord\.com\/channels\/(?:\d+|@me)\/(\d+)(?:[/?#]|$)/)?.[1];
+const latestChannelUrl = url => url?.match(/^(https:\/\/discord\.com\/channels\/(?:\d+|@me)\/\d+)\/\d+(?:[/?#]|$)/)?.[1];
 const healthKey = tabId => `health:${tabId}`;
 const pollKey = tabId => `poll:${tabId}`;
 const pollScanProgress = new Map();
@@ -387,7 +388,7 @@ async function refreshMonitoredTabs(force = false, test = false, recoveryOnly = 
           Object.assign(health,failure);
           await chrome.storage.local.set({[healthKey(tab.id)]:failure});
           await queueDiagnostic('RECOVERY_ATTEMPT_TIMEOUT',diagnosticHealth(tab,channelId,failure,{
-            error:'本次重载后一分钟仍未重新识别到消息',detail:{failed_attempts:failedAttempts}}));
+            error:'本次重载后一分钟仍未恢复消息扫描或最新位置',detail:{failed_attempts:failedAttempts}}));
           if (shouldAlert) await queueRecoveryAlert({channelId,requestedAt:failure.incidentStartedAt,
             attempt:failure.attempt,status:'timeout'});
         }
@@ -402,10 +403,12 @@ async function refreshMonitoredTabs(force = false, test = false, recoveryOnly = 
         const lastRefresh = Number(lastRefreshByTab[tab.id]);
         const poll = healthRecords[pollKey(tab.id)] || {};
         const heartbeat = Math.max(lastScan,Number(poll.lastSuccessAt || 0));
+        const positionStale = health.latestView?.state === 'behind' && Number(health.latestViewBehindAt || 0) > 0
+          && startedAt - health.latestViewBehindAt >= scanStaleAfterMs;
         const scanStale = tab.discarded || Number(poll.consecutiveFailures || 0) >= 2
-          && startedAt - (heartbeat || lastRefresh) >= scanStaleAfterMs;
+          && startedAt - (heartbeat || lastRefresh) >= scanStaleAfterMs || positionStale;
         const candidate = {tab, channelId, lastScan, lastGood, lastRefresh, health,
-          poll,heartbeat,scanStale};
+          poll,heartbeat,scanStale,positionStale};
         if (force || test || scanStale && startedAt >= Math.max(Number(health.nextAttemptAt || 0),
           health.incidentStartedAt ? Number(health.loadedAt || 0) + recoveryRetryMs : 0)
           && startedAt >= Number(health.recoveryPausedUntil || 0)) candidates.push(candidate);
@@ -429,6 +432,7 @@ async function refreshMonitoredTabs(force = false, test = false, recoveryOnly = 
         const attempt = periodicSelected || force ? 0 : Math.min(Number(health.attempt || 0) + 1, 100);
         const nextAttemptAt = periodicSelected || force || test ? 0 : startedAt + recoveryRetryMs;
         const triggerCode = periodicSelected ? 'SCHEDULED' : tab.discarded ? 'TAB_DISCARDED'
+          : selected.positionStale ? 'LATEST_VIEW_STUCK'
           : 'POLL_FAILURE_AND_SCAN_STALE';
         const key = healthKey(tab.id);
         try {
@@ -456,7 +460,9 @@ async function refreshMonitoredTabs(force = false, test = false, recoveryOnly = 
               detail:{trigger_code:triggerCode,discarded:tab.discarded,
                 poll_failures:Number(selected.poll.consecutiveFailures || 0),
                 failed_attempts:Number(health.failedAttempts || 0)}}));
-          await chrome.tabs.reload(tab.id);
+          const latestUrl = latestChannelUrl(tab.url);
+          if (latestUrl) await chrome.tabs.update(tab.id,{url:latestUrl});
+          else await chrome.tabs.reload(tab.id);
           if (test) await chrome.storage.local.set({refreshTestMode:{...refreshTestMode,
             seenTabIds:[...(refreshTestMode.seenTabIds || []),tab.id]}});
           await updateRefreshHistory(tab.id,{channelId,requestedAt:startedAt,loadedAt:0,recoveredAt:0,
@@ -506,6 +512,7 @@ async function refreshMonitoredTabs(force = false, test = false, recoveryOnly = 
               ? 'recovering' : healthy ? 'healthy' : 'failed',
             attempt:Number(health.attempt || 0),lastGoodAt:Number(health.lastGoodAt || 0),
             liveVerifiedAt:Number(health.liveVerifiedAt || 0),
+            latestView:health.latestView || null,
             error:health.error || ''};
         });
       await chrome.storage.local.set({watchdogStatus:{checkedAt:startedAt,details}});
@@ -586,7 +593,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         const isNewMessage = latestSourceId && priorMessageId
           && BigInt(latestSourceId) > BigInt(priorMessageId)
           && sourceCreatedAt >= liveFloorAt - 120000;
-        const recovered = hasContent && (health.status !== 'recovering'
+        const recovered = hasContent && !['behind','error'].includes(request.latestView?.state)
+          && (health.status !== 'recovering'
           || Number(health.loadedAt || 0) >= Number(health.requestedAt || 0)
             && scannedAt >= Number(health.loadedAt || 0));
         update[key] = {...health,channelId:request.channel_id,lastScanAt:scannedAt,
@@ -594,6 +602,9 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           liveFloorAt,
           lastSeenMessageId:isNewMessage || !priorMessageId ? latestSourceId || priorMessageId : priorMessageId,
           liveVerifiedAt:isNewMessage ? scannedAt : Number(health.liveVerifiedAt || 0),
+          latestView:request.latestView || null,
+          latestViewBehindAt:request.latestView?.state === 'behind'
+            ? Number(health.latestViewBehindAt || scannedAt) : 0,
           status:recovered ? 'healthy' : health.status || 'waiting',
           attempt:recovered ? 0 : Number(health.attempt || 0),
           nextAttemptAt:recovered ? 0 : Number(health.nextAttemptAt || 0),
@@ -610,6 +621,12 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           await updateRefreshHistory(tabId,{requestedAt:health.requestedAt,recoveredAt:scannedAt});
         }
         await chrome.storage.local.set(update);
+        if (request.latestView && (request.latestView.action
+          || request.latestView.state !== health.latestView?.state)) {
+          await queueDiagnostic('LIVE_VIEW_FOLLOW',{
+            channel_id:request.channel_id,tab_id:tabId,source_message_id:latestSourceId || undefined,
+            detail:request.latestView});
+        }
         if (request.scan_trace?.request_id) await queueDiagnostic('SCAN_COMPLETED',{
           channel_id:request.channel_id,tab_id:tabId,
           detail:{...request.scan_trace,extracted:Number(request.extracted || 0)}});

@@ -16,6 +16,7 @@ async function verifyPageStages() {
     route:()=>({guild_id:'1',channel_id:channel}),ensurePanel:noop,lastRoute:`1/${channel}`,
     panel:null,seen:new Map(),reportedImageGaps:new Set(),visibleMinutes:new Map(),
     messageNodes:()=>({nodesById:[],contentNodes:[],nodes:new Set()}),combineExtracted:x=>x,
+    followLatest:()=>({state:'unavailable',action:''}),
     chrome:{storage:{local:{get:()=>new Promise(resolve=>{resolveConfig=resolve;})}},
       runtime:{sendMessage:async event=>{events.push(event);}}}};
   const scan = vm.runInNewContext(content.slice(content.indexOf('  let scanSequence ='),

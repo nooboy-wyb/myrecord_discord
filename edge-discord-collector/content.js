@@ -116,6 +116,7 @@
     recoverySend.onclick = () => sendRecovery();
     input.onchange = () => checkLookup(true);
     panel = {host,input,state,results,scanInfo:shadow.getElementById('scan-info'),
+      checkRoot:shadow.getElementById('body'),
       cancelStatus:shadow.getElementById('cancel-status'),
       forwardingButton:shadow.getElementById('forwarding-toggle'),
       forwardingStatus:shadow.getElementById('forwarding-status'),
@@ -474,6 +475,50 @@
     }
     return [...byId.values()];
   }
+  let latestFollowRoute = '';
+  let latestFollowAttemptAt = 0;
+  function followLatest(context, sourceId, paused = false) {
+    const routeKey = `${context.guild_id}/${context.channel_id}`;
+    if (latestFollowRoute !== routeKey) {
+      latestFollowRoute = routeKey;
+      latestFollowAttemptAt = 0;
+    }
+    if (paused) return {state:'paused',action:''};
+    if (!sourceId) return {state:'unavailable',action:''};
+    const message = document.getElementById(`chat-messages-${context.channel_id}-${sourceId}`)
+      || document.getElementById(`chat-messages-${sourceId}`)
+      || document.getElementById(`message-content-${sourceId}`);
+    if (!message) return {state:'unavailable',action:''};
+    const list = message.closest('[data-list-id="chat-messages"]') || message.parentElement;
+    let scroller = list;
+    while (scroller && scroller !== document.body) {
+      if (scroller.clientHeight > 0 && /^(auto|scroll)$/u.test(getComputedStyle(scroller).overflowY)) break;
+      scroller = scroller.parentElement;
+    }
+    if (scroller === document.body) scroller = null;
+    const chat = list?.closest('main') || document;
+    const jump = [...chat.querySelectorAll('[class*="jumpToPresentBar"] button, [class*="jumpToPresentBar"] [role="button"], [role="button"][class*="jumpToPresentBar"], button[aria-label], [role="button"][aria-label]')]
+      .find(button => !button.disabled && button.getAttribute('aria-disabled') !== 'true'
+        && button.getClientRects().length > 0
+        && (/jump to (?:present|latest)|跳(?:转)?[至到](?:现在|当前|最新(?:消息)?)/iu.test(
+          `${button.textContent || ''} ${button.getAttribute('aria-label') || ''}`)
+          || button.closest?.('[class*="jumpToPresentBar"]')
+            && String(button.className || '').includes('barButtonMain')));
+    const distance = scroller ? Math.max(0,scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop) : null;
+    const behind = !!jump || distance !== null && distance > 96;
+    const view = {state:behind ? 'behind' : scroller ? 'bottom' : 'unavailable',
+      distance_px:distance,jump_available:!!jump,action:''};
+    if (!behind || latestFollowAttemptAt && Date.now() - latestFollowAttemptAt < 15_000) return view;
+    latestFollowAttemptAt = Date.now();
+    if (jump) {
+      jump.click();
+      view.action = 'jump_to_latest';
+    } else {
+      scroller.scrollTo({top:scroller.scrollHeight,behavior:'instant'});
+      view.action = 'scroll_to_bottom';
+    }
+    return view;
+  }
   let scanSequence = 0;
   async function scan(forceResubmit = false, poll = null) {
     const context = route();
@@ -550,6 +595,11 @@
         observed_at:Date.now(),config_ms:configReadAt - startedAt};
       chrome.runtime.sendMessage({type: 'capture', message}).catch(() => {});
     }
+    let latestView;
+    try {
+      latestView = followLatest(context,latestSourceId,forceResubmit
+        || panel?.checkRoot?.hidden === false || panel?.recovery?.root.hidden === false);
+    } catch (error) { latestView = {state:'error',action:'',error:String(error).slice(0,200)}; }
     const firstTime = document.querySelector('time');
     const ancestry = [];
     for (let el = firstTime, i = 0; el && i < 5; el = el.parentElement, i++) {
@@ -557,7 +607,7 @@
     }
     chrome.runtime.sendMessage({
       type: 'pageStatus', channel_id: context.channel_id, allowed,
-      count: nodes.size, extracted, latestSourceId, contentCount: contentNodes.length,
+      count: nodes.size, extracted, latestSourceId, latestView, contentCount: contentNodes.length,
       diagnostics: {
         times: document.querySelectorAll('time').length,
         listItems: document.querySelectorAll('li').length,
